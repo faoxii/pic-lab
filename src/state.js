@@ -48,7 +48,8 @@ let logId = 0;
 const blankBench = () => { const b = new Bench(); for (const m in b.wiring) for (const s in b.wiring[m]) b.wiring[m][s] = null; b.active = new Set(); b.rebuild(); return b; };
 export const useStore = create((set, get) => ({
   ...mplabSlice(set, get, { ls, engine, LESSONS, blankBench }), ...examSlice(set, get, { ls, bench, LESSONS }),
-  lessonId: ls.get('lesson', LESSONS[0].id),
+  // une leçon retirée depuis (ex. « spi ») peut être restée dans le navigateur : on repart de la première
+  lessonId: (LESSONS.find(l => l.id === ls.get('lesson', null)) || LESSONS[0]).id,
   done: ls.get('done', {}),
   code: '',
   state: 'idle', simTime: 0, effSpeed: 1,

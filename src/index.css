@@ -217,3 +217,4 @@ table.meas th{color:var(--ink2);font-size:11px;letter-spacing:.08em}
 .lcard.exam{background:var(--navy);color:#fff}.lcard.exam .lic{background:#ffd36b;color:#1c2338}.lcard.exam:hover{background:#2f3b63}
 @media (max-width:900px){.exparts small{display:none}.extime{font-size:16px;min-width:66px}.exbar{gap:6px;padding:0 8px}}
 .lcard.exam .lt{color:#fff}
+.secours{max-width:520px;margin:12vh auto;padding:0 20px;line-height:1.5}.secours h1{font-size:24px}.secours pre{margin-top:20px;font-size:12px;white-space:pre-wrap;opacity:.7}
