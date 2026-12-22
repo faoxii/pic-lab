@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { useStore, engine, LESSONS, PICM } from './state.js';
+import { ExamBar, ExamDialogs } from './ui/Exam.jsx';
 import Panel from './ui/Panel.jsx';
+import { Zoom } from './ui/Instruments.jsx';
 import { cancelPending } from './interact.js';
 import { calloutSpots, calloutDom, MODS } from './layout.js';
+const Mplab = lazy(() => import('./ui/mplab/Mplab.jsx'));
 const Scene = lazy(() => import('./scene/Scene.jsx'));
 const { KEY_LAYOUTS } = PICM;
 
-const ICONS = { timer: '⧗', clavier: '#', musique: '♪', spi: '⇄', freq: '≋', seg1: '8', seg2: '9', seg3: '⁴', bp: '◉', chrono: '⏱', adc: '∿', lcd: 'Aa', serrure: '⌗', libre: '+' };
+const ICONS = { timer: '⧗', clavier: '#', musique: '♪', i2ct: '°C', i2ch: '⏲', i2cm: '▦', pwm: '⊓', ctp1: '⧗', ctp2: '⊓', ctp3: '⇄', ctp4: '∿', ctp5: '≋', ctp6: '⊓', ctp7: '⏱', ctp8: '♪', ctp9: '°C', ctp10: 'Σ', ctp11: '!', ctp12: '◉', ctp13: '▦', ctp14: '⊓', ctp15: '⏱', ctp16: '≋', ctp17: '▤', ctp18: '⏲', freq: '≋', seg1: '8', seg2: '9', seg3: '⁴', bp: '◉', chrono: '⏱', adc: '∿', lcd: 'Aa', serrure: '⌗', libre: '+' };
 
 function Clock() {
   const [d, setD] = useState(new Date());
@@ -119,6 +122,7 @@ function Toolbar() {
   );
 }
 function Lessons() {
+  const exam = useStore(s => s.exam);
   const lessonId = useStore(s => s.lessonId), done = useStore(s => s.done);
   const ref = useRef();
   const [ask, setAsk] = useState(null);
@@ -127,13 +131,15 @@ function Lessons() {
     if (L.id === st.lessonId) return;
     st.loadLesson(L.id);
   };
+  if (exam) return null;
   return (
     <div className="lessons">
       <div className="lhd">⚡ LEÇONS · MICRO-INFO</div>
       <div className="lrow">
         <div className="lscroll" ref={ref}>
+          <button className="lcard exam" onClick={() => useStore.setState({ examDlg: 'start' })}><span className="lic">20</span><span className="lt">CTP BLANC · 2 H</span></button>
           {LESSONS.map((L, i) => (
-            <button key={L.id} className={'lcard' + (L.id === lessonId ? ' on' : '')} onClick={() => go(L)}>
+            <button key={L.id} className={'lcard' + (L.ctp ? ' ctpc' : '') + (L.id === lessonId ? ' on' : '')} onClick={() => go(L)}>
               <span className="lic">{ICONS[L.id] || '•'}</span>
               <span className="lt">{L.free ? '' : i + '. '}{L.title.toUpperCase()}</span>
               {done[L.id] && <span className="ok">✓</span>}
@@ -171,7 +177,7 @@ function Modal() {
     </div>
   );
 }
-const MOD_LABEL = { seg7: '7 segments', lcd: 'LCD 16×2', keypad: 'Clavier', buttons: 'Boutons poussoirs', switches: 'Interrupteurs', pots: 'Potentiomètres', buzzer: 'Buzzer', dac: 'MCP4921 (SPI)', gbf: 'GBF', bnc: 'BNC + oscilloscope' };
+const MOD_LABEL = { seg7: '7 segments', lcd: 'LCD 16×2', keypad: 'Clavier', buttons: 'Boutons poussoirs', switches: 'Interrupteurs', pots: 'Potentiomètres', buzzer: 'Buzzer', i2c: 'Module I2C', gbf: 'GBF', bnc: 'Oscilloscope' };
 function AddModules() {
   const active = useStore(s => s.active), open = useStore(s => s.addOpen);
   const st = useStore.getState();
@@ -205,21 +211,22 @@ function Overlays() {
 import * as interact from './interact.js';
 window.__piclab = Object.assign(window.__piclab || {}, { useStore, engine, interact });
 export default function App() {
-  const expanded = useStore(s => s.codeExpanded);
-  const [mview, setMview] = useState('scene');
+  const exam = useStore(s => !!s.exam), ide = useStore(s => s.ide), [mview, setMview] = useState(ide === 'closed' ? 'scene' : 'panel');
   useEffect(() => {
     const st = useStore.getState(); st.loadLesson(st.lessonId);
     const inEditor = e => e.target.closest && (e.target.closest('.cm-editor') || ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName));
     const down = e => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); useStore.getState().compileRun(); return; }
-      if (e.key === 'Escape') { cancelPending(); useStore.setState({ codeExpanded: false }); }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); const s = useStore.getState(); if (s.ide === 'closed') s.compileRun(); else if (!s.busy && !s.dlg) s.ideGo('run'); return; }
+      if (useStore.getState().dlg) return;
+      if (e.key === 'Escape') { cancelPending(); useStore.setState({ zoom: null }); }
       if (inEditor(e) || e.repeat) return;
     };
     addEventListener('keydown', down);
     return () => removeEventListener('keydown', down);
   }, []);
   return (
-    <div className={'app m-' + mview + (expanded ? ' wide' : '')}>
+    <div className={'app m-' + mview + (ide === 'split' ? ' ide-split' : '') + (exam ? ' exam-on' : '')}>
+      <ExamBar /><ExamDialogs />
       <div className="stage">
         <Suspense fallback={<div className="loading">Chargement de la scène 3D…</div>}><Scene /></Suspense>
         <div className="brand">
@@ -234,8 +241,9 @@ export default function App() {
         <Toolbar />
         <Lessons />
       </div>
-      <Panel />
+      {ide === 'closed' ? <Panel /> : <Suspense fallback={<div className="mx-load">Ouverture de MPLAB X…</div>}><Mplab /></Suspense>}
       <nav className="mtabs"><button className={mview === 'scene' ? 'on' : ''} onClick={() => setMview('scene')}>Banc 3D</button><button className={mview === 'panel' ? 'on' : ''} onClick={() => setMview('panel')}>Code & câblage</button></nav>
+      <Zoom />
       <Overlays />
       <Sound />
       <Modal />

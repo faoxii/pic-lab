@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore, engine, LESSONS, lessonWiring, itemDone, pinName, PICM } from '../state.js';
-import { MODS, MOD_ORDER, SIG_LABEL } from '../layout.js';
-import CodeEditor, { gotoLine } from './CodeEditor.jsx';
+import { MODS, SIG_LABEL, modName } from '../layout.js';
 import { MEMO } from './memo.js';
-import { drawScope, scopeStats, fmtF, fmtT, fmtV } from '../scope.js';
+import Instruments from './Instruments.jsx';
+import Ctp from './Ctp.jsx';
+import { Ic } from './mplab/icons.jsx';
 const { PORTS, PMASK, PCFG } = PICM;
 
-function Apercu() {
+// Vérifications faites sur l'état réel du montage
+function Checks({ L }) {
+  const [, setT] = useState(0); useEffect(() => { const i = setInterval(() => setT(t => t + 1), 400); return () => clearInterval(i); }, []);
+  const sim = engine.sim, r = sim ? L.check({ pic: sim.pic, bench: engine.bench, sim }) : null;
+  return <div className="checks"><div className="k">VÉRIFIÉ SUR LE MONTAGE</div>{r ? <ul className="res">{r.map(([l, ok], i) => <li key={i} className={ok ? 'ok' : 'ko'}>{ok ? '✓' : '○'} {l}</li>)}</ul> : <p className="mut small">Lance ton programme : les résultats s'affichent ici.</p>}</div>;
+}
+export function Apercu() {
   const lessonId = useStore(s => s.lessonId), selected = useStore(s => s.selected);
   const L = LESSONS.find(l => l.id === lessonId);
   return (
@@ -15,6 +22,7 @@ function Apercu() {
       <div className="k">LEÇON</div>
       <h2>{L.title}</h2>
       <p className="goal">{L.goal}</p>
+      {L.ctp && <Ctp kind={L.ctp} />}{L.check && <Checks L={L} />}
       <ul className="notes">{L.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>
       {L.defi && <div className="defi"><b>Défi :</b> {L.defi}</div>}
       {L.solution && <div className="row" style={{ marginTop: 10 }}><span className="mut small">Le code part d'un squelette à compléter.</span><button className="btn sm" onClick={() => useStore.setState({ modal: 'solution' })}>💡 Voir un exemple de solution</button></div>}
@@ -23,6 +31,7 @@ function Apercu() {
   );
 }
 function Cablage() {
+  const exam = useStore(s => s.exam);
   const lessonId = useStore(s => s.lessonId), wiring = useStore(s => s.wiring), ribbons = useStore(s => s.ribbons), active = useStore(s => s.active);
   const st = useStore.getState();
   const L = LESSONS.find(l => l.id === lessonId);
@@ -36,12 +45,12 @@ function Cablage() {
     <div className="tabbody">
       {L.free ? <div className="howto" style={{ marginTop: 0 }}><b>Banc libre</b> : aucun câblage imposé. Clique sur une broche d'un module puis sur une broche du PIC pour poser un fil.<div style={{ marginTop: 6 }}><button className="btn sm ghost" onClick={() => st.unplugAll()}>Tout débrancher</button></div></div> : <>
       <div className="row between"><div className="k">BRANCHEMENTS DU TP · {nDone}/{items.length}</div>
-        <div className="row"><button className="btn sm" onClick={() => st.autoWire()}>Câbler pour moi</button><button className="btn sm ghost" onClick={() => st.unplugAll()}>Tout débrancher</button></div></div>
+        <div className="row">{!exam && <button className="btn sm" onClick={() => st.autoWire()}>Câbler pour moi</button>}<button className="btn sm ghost" onClick={() => st.unplugAll()}>Tout débrancher</button></div></div>
       <div className="bar"><i style={{ width: (items.length ? nDone / items.length * 100 : 0) + '%' }} /></div>
       <table className="wt"><tbody>
         {items.map((it, i) => {
           const ok = itemDone(it, wiring, ribbons);
-          const txt = it.kind === 'ribbon' ? <>Nappe <b>{MODS[it.mod].ribbons[it.group].label}</b> → <b>PORT{PORTS[it.port]}</b></> : <><b>{SIG_LABEL(it.sig)}</b> <span className="mut">({MODS[it.mod].title.replace('Module ', '')})</span> → <b>{pinName(it.pin)}</b></>;
+          const txt = it.kind === 'ribbon' ? <>Nappe <b>{MODS[it.mod].ribbons[it.group].label}</b> → <b>PORT{PORTS[it.port]}</b></> : <><b>{SIG_LABEL(it.sig)}</b> <span className="mut">({modName(it.mod)})</span> → <b>{pinName(it.pin)}</b></>;
           return <tr key={i} className={ok ? 'ok' : ''}><td>{ok ? '✓' : '○'}</td><td>{txt}</td></tr>;
         })}
       </tbody></table></>}
@@ -79,6 +88,8 @@ function debugHtml() {
   row('T1CON', r.T1CON); s += `<tr><td>TMR1</td><td>${hx(p.t1.val, 4)}</td><td colspan=2>${p.t1.val}</td></tr>`;
   row('T2CON', r.T2CON, 'TMR2 = ' + r.TMR2 + ' · PR2 = ' + r.PR2);
   row('PIR1', r.PIR1, 'PSPIF ADIF RCIF TXIF SSPIF CCP1IF TMR2IF TMR1IF'); row('PIE1', r.PIE1);
+  row('SSPCON1', r.SSPCON1, `WCOL SSPOV SSPEN CKP SSPM · ${(r.SSPCON1 & 0x2F) === 0x28 ? 'I2C maître' : r.SSPCON1 & 0x20 ? 'actif' : 'éteint'}`); row('SSPCON2', r.SSPCON2, 'GCEN ACKSTAT ACKDT ACKEN RCEN PEN RSEN SEN'); row('SSPSTAT', r.SSPSTAT, 'SMP CKE D/A P S R/W UA BF'); row('SSPADD', r.SSPADD, 'SCL = ' + (p.fcy / (r.SSPADD + 1) / 1000).toFixed(1) + ' kHz'); row('SSPBUF', r.SSPBUF);
+  row('CCPR1L', r.CCPR1L, `DC1B = ${r.CCP1CON >> 4 & 3} · T = ${(p.pwm().T / p.fcy * 1e6).toFixed(1)} µs · Th = ${(p.pwm().Th / p.fcy * 1e6).toFixed(1)} µs`);
   row('ADCON0', r.ADCON0, `AN${(r.ADCON0 >> 3) & 7} · ${r.ADCON0 & 1 ? 'ADON' : 'éteint'}${r.ADCON0 & 4 ? ' · conversion…' : ''}`);
   row('ADCON1', r.ADCON1, `${r.ADCON1 & 0x80 ? 'droite' : 'gauche'} · AN7…AN0 = ${PCFG[r.ADCON1 & 15]}`);
   const res = r.ADCON1 & 0x80 ? ((r.ADRESH & 3) << 8 | r.ADRESL) : (r.ADRESH << 2 | r.ADRESL >> 6);
@@ -91,58 +102,6 @@ function Debug() {
   return <div className="tabbody mono" dangerouslySetInnerHTML={{ __html: debugHtml() }} />;
 }
 
-const TDIVS = [1e-5, 5e-5, 1e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1];
-function Instruments() {
-  const active = useStore(s => s.active), wiring = useStore(s => s.wiring);
-  const S = useStore(s => s.scope);
-  const [, setT] = useState(0);
-  const refresh = () => setT(t => t + 1);
-  const cv = useRef();
-  useEffect(() => { let raf, k = 0; const loop = () => { if (cv.current) drawScope(cv.current, useStore.getState().scope, false); if (++k % 12 === 0) refresh(); raf = requestAnimationFrame(loop); }; loop(); return () => cancelAnimationFrame(raf); }, []);
-  const g = engine.bench.gbf, st = useStore.getState();
-  const upd = (k, v) => { g[k] = v; refresh(); engine.sim?.pic.inputsChanged(); };
-  const setS = (fn) => { fn(S); refresh(); };
-  const add = m => st.setActive([...active, m]);
-  const pinTxt = (m, s) => wiring[m] && wiring[m][s] !== null && wiring[m][s] !== undefined ? pinName(wiring[m][s]) : 'non branché';
-  const logf = Math.log10(Math.max(1, g.f));
-  const M = [['Fréquence', 'f', fmtF], ['Période T', 'T', fmtT], ['Demi-période T/2', 'T', v => v == null ? '—' : fmtT(v / 2)], ['Largeur haut (+W)', 'Th', fmtT], ['Largeur bas (−W)', 'Tl', fmtT], ['Rapport cyclique', 'duty', v => v == null ? '—' : v.toFixed(1) + ' %'],
-    ['Vmax', 'vmax', fmtV], ['Vmin', 'vmin', fmtV], ['Vcc (crête à crête)', 'vpp', fmtV], ['Vmoy', 'vmoy', fmtV]];
-  return (
-    <div className="tabbody">
-      <div className="row between"><div className="k">OSCILLOSCOPE</div>{!active.includes('bnc') && <button className="btn sm" onClick={() => add('bnc')}>+ module BNC</button>}</div>
-      <canvas ref={cv} width={640} height={384} className="scope" />
-      <div className="scopectl">
-        <label>Temps/div <select value={S.tdiv} onChange={e => setS(s => s.tdiv = +e.target.value)}>{TDIVS.map(t => <option key={t} value={t}>{fmtT(t)}</option>)}</select></label>
-        <label>Déclenchement <select value={S.trigSrc} onChange={e => setS(s => s.trigSrc = e.target.value)}><option value="ch1">CH1</option><option value="ch2">CH2</option></select>
-          <select value={S.trigEdge} onChange={e => setS(s => s.trigEdge = e.target.value)}><option value="up">front ↑</option><option value="down">front ↓</option></select></label>
-        <button className={'btn sm' + (S.run ? ' ghost' : '')} onClick={() => setS(s => { s.run = !s.run; s.frozen = s.run ? null : s.lastT0; })}>{S.run ? '❚❚ Stop' : '▶ Run'}</button>
-      </div>
-      {['ch1', 'ch2'].map(ch => (
-        <div key={ch} className="chrow">
-          <b style={{ color: ch === 'ch1' ? '#b89a00' : '#1a9fb0' }}>{ch.toUpperCase()}</b>
-          <select value={engine.bench.scopeSrc[ch]} onChange={e => { engine.bench.scopeSrc[ch] = e.target.value; useStore.getState().syncWiring(); refresh(); }}>
-            <option value="pin">fil : {pinTxt('bnc', ch)}</option>{active.includes('dac') && <option value="dac">Vout MCP4921</option>}{active.includes('gbf') && <option value="gbf">GBF direct</option>}</select>
-          <select value={S.vdiv[ch]} onChange={e => setS(s => s.vdiv[ch] = +e.target.value)}>{[0.5, 1, 2, 5].map(v => <option key={v} value={v}>{v} V/div</option>)}</select>
-          <span className="mut small">position</span><button className="btn sm ghost" onClick={() => setS(s => s.pos[ch] -= 0.5)}>▼</button><button className="btn sm ghost" onClick={() => setS(s => s.pos[ch] += 0.5)}>▲</button>
-        </div>))}
-      <table className="meas"><thead><tr><th>Mesure</th><th style={{ color: '#b89a00' }}>CH1</th><th style={{ color: '#1a9fb0' }}>CH2</th></tr></thead>
-        <tbody>{M.map(([l, k, f]) => <tr key={k}><td>{l}</td>{['ch1', 'ch2'].map(ch => <td key={ch} className="mono">{scopeStats[ch] ? f(scopeStats[ch][k]) : '—'}</td>)}</tr>)}</tbody></table>
-      <div className="howto small"><b>Vérifier un timer :</b> si l'interruption inverse la broche (<code>TEST_PIN ^= 1</code>), il faut <b>2 interruptions</b> pour faire une période complète. Donc <b>intervalle du timer = T / 2</b> (= largeur haute pour un carré 50 %). Ex. : timer de 10 ms → T = 20 ms à l'oscillo.</div>
-      <p className="mut small">Mesures de temps prises au seuil de 2,5 V sur les derniers fronts ; mesures de tension sur la fenêtre affichée.</p>
-      <div className="row between" style={{ marginTop: 14 }}><div className="k">GBF</div>{!active.includes('gbf') && <button className="btn sm" onClick={() => add('gbf')}>+ GBF</button>}</div>
-      <div className="gbf">
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>{[['square', '⊓ Carré TTL'], ['sine', '∿ Sinus'], ['triangle', '⋀ Triangle']].map(([k, l]) => <button key={k} className={'chip tog' + (g.wave === k ? ' on' : '')} onClick={() => upd('wave', k)}>{l}</button>)}</div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <input type="range" min={0} max={4.7} step={0.001} value={logf} onChange={e => upd('f', Math.round(Math.pow(10, +e.target.value) * 100) / 100)} style={{ flex: 1 }} />
-          <input type="number" min={0.1} max={50000} step="any" value={g.f} onChange={e => upd('f', Math.max(0.1, Math.min(50000, +e.target.value || 1)))} className="num" /> Hz
-        </div>
-        {g.wave === 'square' && <div className="row small" style={{ marginTop: 6 }}>Rapport cyclique <input type="range" min={0.05} max={0.95} step={0.05} value={g.duty} onChange={e => upd('duty', +e.target.value)} /> {Math.round(g.duty * 100)} %</div>}
-        <p className="mut small">Sortie GBF ← {pinTxt('gbf', 'out')}. Le signal suit le temps simulé : avec la vitesse ×0,01 il ralentit aussi.</p>
-      </div>
-    </div>
-  );
-}
-
 function Console() {
   const logs = useStore(s => s.logs);
   const ref = useRef();
@@ -152,45 +111,35 @@ function Console() {
       <div className="termhd"><span>TERMINAL</span><button onClick={() => useStore.getState().clearLogs()}>EFFACER</button></div>
       <div className="termbody" ref={ref}>
         {!logs.length && <div className="log info">Appuie sur ▶ pour compiler et lancer le programme.</div>}
-        {logs.map(l => <div key={l.id} className={'log ' + l.k}>{l.l ? <a onClick={() => gotoLine(l.l)}>L{l.l}</a> : <span className="nol" />}<span>{l.m}</span></div>)}
+        {logs.map(l => <div key={l.id} className={'log ' + l.k}>{l.l ? <a onClick={() => useStore.getState().openAt(l.f || 'main.c', l.l)}>L{l.l}</a> : <span className="nol" />}<span>{l.m}</span></div>)}
       </div>
     </div>
   );
 }
 
 export default function Panel() {
-  const tab = useStore(s => s.tab), state = useStore(s => s.state), expanded = useStore(s => s.codeExpanded);
+  const tab = useStore(s => s.tab), state = useStore(s => s.state);
   const st = useStore.getState();
   const tabs = [['apercu', 'APERÇU'], ['cablage', 'CÂBLAGE'], ['instr', 'INSTRUMENTS'], ['debug', 'DEBUG'], ['memo', 'MÉMO']];
+  const file = useStore(s => s.cur.f), dbg = useStore(s => s.dbg);
+  const exam = useStore(s => s.exam);
   const running = state === 'run' || state === 'pause';
   const lessonId = useStore(s => s.lessonId);
-  const hasSol = !!(LESSONS.find(l => l.id === lessonId) || {}).solution;
   return (
-    <aside className={'panel' + (expanded ? ' expanded' : '')}>
-      {!expanded && <div className={'card tabs-card' + (tab === 'instr' || tab === 'debug' ? ' tall' : '')}>
+    <aside className={'panel'}>
+      <div className={'card tabs-card' + (tab === 'instr' || tab === 'debug' || (tab === 'apercu' && (LESSONS.find(l => l.id === lessonId) || {}).ctp) ? ' tall' : '')}>
         <div className="tabs">{tabs.map(([k, l]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => useStore.setState({ tab: k })}>{l}</button>)}</div>
         {tab === 'apercu' && <Apercu />}{tab === 'cablage' && <Cablage />}{tab === 'instr' && <Instruments />}{tab === 'debug' && <Debug />}
         {tab === 'memo' && <div className="tabbody memo" dangerouslySetInnerHTML={{ __html: MEMO }} />}
-      </div>}
+      </div>
       <div className="card code-card">
-        <div className="codehd">
-          <div><div className="k">À VOUS DE CODER</div><div className="fname">main.c · XC8</div></div>
-          <div className="row">
-            <label className="ib" title="Ouvrir un fichier .c de ton PC" style={{ display: 'grid', placeItems: 'center', cursor: 'pointer' }}>⇪<input type="file" accept=".c,.h,.txt" hidden onChange={async e => {
-              const f = e.target.files[0]; if (!f) return; const buf = await f.arrayBuffer();
-              let txt = new TextDecoder('utf-8').decode(buf); if (/\uFFFD/.test(txt)) txt = new TextDecoder('windows-1252').decode(buf);
-              st.setCode(txt); st.log('info', `Fichier ${f.name} chargé. Vérifie le câblage (onglet Câblage) : il doit correspondre à l'en-tête de ton fichier.`); e.target.value = '';
-            }} /></label>
-            <button className="ib" title="Repartir du squelette" onClick={() => useStore.setState({ modal: 'reset' })}>↺</button>
-            {hasSol && <button className="solbtn" title="Voir un exemple de solution" onClick={() => useStore.setState({ modal: 'solution' })}>💡 Solution</button>}
-            <button className="ib" title="Copier" onClick={async () => { try { await navigator.clipboard.writeText(useStore.getState().code); useStore.setState({ toast: 'Code copié' }); setTimeout(() => useStore.setState({ toast: null }), 1500); } catch (e) { } }}>⧉</button>
-            <button className="ib" title={expanded ? 'Réduire' : 'Agrandir l\'éditeur'} onClick={() => useStore.setState({ codeExpanded: !expanded })}>{expanded ? '⤡' : '⤢'}</button>
-            {running && <button className="ib" title="Pause" onClick={() => st.togglePause()}>{state === 'pause' ? '▶' : '❚❚'}</button>}
-            {running && <button className="ib" title="Arrêter" onClick={() => st.halt()}>■</button>}
-            <button className="run" title="Compiler et lancer (Ctrl+Entrée)" onClick={() => st.compileRun()}>▶ {running ? 'Relancer' : 'Lancer'}</button>
-          </div>
+        <button className="mxopen" onClick={() => st.setIde('split')}><Ic n="x" s={30} /><span><b>Ouvrir MPLAB X</b><small>écrire, compiler et déboguer {file}</small></span><i>→</i></button>
+        <div className="row runrow">
+          {!exam && <><button className="btn sm ghost" onClick={() => st.guideStart()}>Exemple guidé : le Debug</button><button className="btn sm ghost" onClick={() => useStore.setState({ examDlg: 'start' })}>CTP blanc</button></>}<span style={{ flex: 1 }} />
+          {running && <button className="ib" title="Pause" aria-label="Pause" onClick={() => dbg ? (state === 'pause' ? st.dbgContinue() : st.dbgPause()) : st.togglePause()}>{state === 'pause' ? '▶' : '❚❚'}</button>}
+          {(running || dbg) && <button className="ib" title="Arrêter" aria-label="Arrêter" onClick={() => st.halt()}>■</button>}
+          <button className="run" title="Compiler et lancer (Ctrl+Entrée)" onClick={() => st.compileRun()}>▶ {running ? 'Relancer' : 'Lancer'}</button>
         </div>
-        <div className="editor"><CodeEditor /></div>
         <Console />
       </div>
     </aside>

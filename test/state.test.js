@@ -1,0 +1,7 @@
+import test from 'node:test'; import assert from 'node:assert/strict';
+const mem = new Map([['piclab3d.bench.libre', JSON.stringify({ wiring: { dac: { cs: 22 }, bnc: { ch1: 16, ch2: null } }, ribbons: {}, active: ['dac', 'bnc'], scopeSrc: { ch1: 'dac', ch2: 'gbf' } })], ['piclab3d.lesson', '"spi"']]);
+globalThis.localStorage = { getItem: k => mem.has(k) ? mem.get(k) : null, setItem: (k, v) => mem.set(k, v), removeItem: k => mem.delete(k) };
+const { useStore, engine, LESSONS } = await import('../src/state.js'), { placements, MODS } = await import('../src/layout.js');
+test('une ancienne sauvegarde avec le MCP4921 s\'ouvre', () => { const st = useStore.getState(); st.loadLesson('spi'); assert.equal(useStore.getState().lessonId, LESSONS[0].id); assert.deepEqual(useStore.getState().active, ['bnc']); assert.equal(engine.bench.wiring.bnc.ch1, 16); assert.equal(engine.bench.scopeSrc.ch1, 'pin'); assert.equal(engine.bench.scopeSrc.ch2, 'gbf'); });
+test('chaque leçon se charge, se câble et se lance', () => { for (const L of LESSONS) { const st = useStore.getState(); st.loadLesson(L.id); st.autoWire(); assert.ok(st.compileRun(), L.id); st.halt(); } });
+test('les modules ne se chevauchent pas', () => { for (const L of LESSONS) { const P = placements(L.modules), k = L.modules.filter(m => P[m] && !P[m].lean); for (const a of k) for (const b of k) if (a < b) assert.ok(Math.abs(P[a].x - P[b].x) >= (MODS[a].w + MODS[b].w) / 2 - 0.01 || Math.abs(P[a].z - P[b].z) >= (MODS[a].d + MODS[b].d) / 2 - 0.01, `${L.id} : ${a} / ${b}`); } });

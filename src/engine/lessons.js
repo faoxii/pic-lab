@@ -9,9 +9,9 @@ const DEFAULT_WIRING = {
   switches: { i0: 'RC4', i1: null, i2: null, i3: null },
   pots: { pot0: 'RA3', pot1: null, pot2: null, pot3: null },
   gbf: { out: 'RB0' },
-  bnc: { ch1: 'RC0', ch2: null },
+  bnc: { ch1: 'RC0', ch2: null, ch3: null, ch4: null },
   buzzer: { buz: 'RC2' },
-  dac: { cs: 'RC6', sck: 'RC3', sdi: 'RC5', ldac: 'RC7' },
+  i2c: { scl: 'RC3', sda: 'RC4', tout: null, sqw: null },
 };
 
 // ---------- blocs de code communs (même style que les TP) ----------
@@ -289,6 +289,55 @@ const SUB_TITLE = `
 /****************************************************************************/
 `;
 const SEG_CAB = ['PORT D -> nappe du module 7 segments', 'RB5 -> Dis0, RB4 -> Dis1, RB3 -> Dis2, RB2 -> Dis3'];
+const I2C_CAB = ['RC3 -> SCL du module I2C (et oscillo C2)', 'RC4 -> SDA du module I2C (et oscillo C1)'];
+const I2C_LIB = `
+/****************************************************************************/
+/*      B U S   I 2 C   (SCL = RC3, SDA = RC4)                              */
+/****************************************************************************/
+// SCL = Fosc / (4 x (SSPADD + 1)) = 4 MHz / 40 = 100 kHz (maximum du DS1307 et du PCF8574A)
+void i2c_init(void)
+{
+    TRISCbits.TRISC3 = 1;     // SCL et SDA en entrée : le MSSP les pilote
+    TRISCbits.TRISC4 = 1;
+    SSPADD = 9;
+    SSPSTATbits.SMP = 1;      // pas de limitation de pente à 100 kHz
+    SSPCON1 = 0b00101000;     // SSPEN = 1, I2C maître
+}
+
+// attend qu'aucune opération ne soit en cours
+void i2c_idle(void)
+{
+    while ((SSPCON2 & 0x1F) || SSPSTATbits.R_W);
+}
+
+void i2c_start(void)   { i2c_idle(); SSPCON2bits.SEN  = 1; }
+void i2c_restart(void) { i2c_idle(); SSPCON2bits.RSEN = 1; }
+void i2c_stop(void)    { i2c_idle(); SSPCON2bits.PEN  = 1; }
+
+// envoie un octet, renvoie 0 si le composant a répondu (ACK), 1 sinon
+unsigned char i2c_write(unsigned char data)
+{
+    i2c_idle();
+    SSPBUF = data;
+    i2c_idle();
+    return SSPCON2bits.ACKSTAT;
+}
+
+// lit un octet, puis répond x : 0 = ACK (encore un octet), 1 = NACK (dernier)
+unsigned char i2c_read(unsigned char x)
+{
+    unsigned char octet;
+    i2c_idle();
+    SSPCON2bits.RCEN = 1;
+    while (!SSPSTATbits.BF);
+    octet = SSPBUF;
+    i2c_idle();
+    SSPCON2bits.ACKDT = x;
+    SSPCON2bits.ACKEN = 1;
+    return octet;
+}
+`;
+const lcdText = B => [0, 1].map(l => Array.from({ length: 16 }, (_, c) => String.fromCharCode(B.lcd.charAt(l, c))).join('')).join('|');
 const LCD_CAB = ['PORT D -> nappe du module LCD', 'RB5 -> RS, RB4 -> RW, RB3 -> E'];
 
 const LESSONS = [
@@ -451,6 +500,38 @@ void init_timer0(void)
     {
         refresh_afficheur(compteur, 1);   // point après les secondes : SS.cc
     }
+}
+`
+  },
+  {
+    id: 'pwm', title: 'PWM : régler T et Th', icon: '⊓', modules: ['bnc'],
+    wiring: { bnc: { ch1: 'RC2' } },
+    goal: 'Sortir sur RC2 (CCP1) un signal de période T = 2 ms avec un niveau haut Th = 0,5 ms.',
+    notes: [
+      'T = (PR2 + 1) × 4 × Tosc × prédiviseur. À 4 MHz : T = (PR2 + 1) × 1 µs × prédiviseur. PR2 ne dépasse pas 255, donc 2 ms demande un prédiviseur de 16 : PR2 = 2000 / 16 − 1 = 124.',
+      'Th = (CCPR1L:DC1B) × Tosc × prédiviseur = valeur × 0,25 µs × 16 = valeur × 4 µs. Pour 500 µs : valeur = 125 = 0b00011111 01, donc CCPR1L = 31 et DC1B = 1.',
+      'RC2 doit être en sortie (TRISC2 = 0), Timer2 lancé (TMR2ON = 1) et CCP1M = 1100 (mode PWM).',
+      'Oscillo : 500 µs/, puis touche Quick Meas : T et PW+ doivent afficher 2 ms et 500 µs.'
+    ],
+    defi: 'Garde T = 2 ms et fais varier Th de 0 à 100 % en 1 s.',
+    check: ({ pic }) => { const w = pic.pwm(), us = 1e6 / pic.fcy, on = pic.pwmActive() && !(pic.tris[2] & 4); return [['le PWM sort sur RC2', !!on], [`T = 2 ms (mesuré ${on ? (w.T * us / 1e3).toFixed(3) : '—'} ms)`, on && Math.abs(w.T * us - 2000) <= 20], [`Th = 0,5 ms (mesuré ${on ? (w.Th * us / 1e3).toFixed(3) : '—'} ms)`, on && Math.abs(w.Th * us - 500) <= 8]]; },
+    code: HEAD('pwm.c', 'PWM sur RC2 : T = 2 ms, Th = 0,5 ms', ['RC2 (CCP1) -> oscilloscope voie 1']) + IT_VIDE + SUB_TITLE + `
+/* T  = 2000 us = (PR2 + 1) x 1 us x 16       -> PR2 = 124
+ * Th =  500 us = valeur x 0,25 us x 16       -> valeur = 125 = 31 x 4 + 1
+ */
+void init_pwm(void)
+{
+    TRISCbits.TRISC2 = 0;     // RC2 en sortie
+    PR2 = 124;
+    CCPR1L = 31;              // 8 bits de poids fort
+    CCP1CON = 0b00001100;     // mode PWM
+    CCP1CONbits.DC1B = 1;     // 2 bits de poids faible
+    T2CON = 0b00000111;       // Timer2 lancé, prédiviseur 1:16
+}
+` + MAIN_TITLE + `void main(void)
+{
+    init_pwm();
+    while (1);                // le PWM tourne tout seul
 }
 `
   },
@@ -933,69 +1014,323 @@ signed char note_de(char t)
 `
   },
   {
-    id: 'spi', title: 'TP6 · Bus SPI + CNA', icon: '⇄', modules: ['dac', 'bnc'],
-    wiring: { bnc: { ch1: null } }, scope: { ch1: 'dac' },
-    goal: 'Envoyer des valeurs 12 bits au convertisseur MCP4921 par le bus SPI et générer un triangle.',
+    id: 'i2ct', title: 'TP6 · I2C : température', icon: '°C', modules: ['lcd', 'i2c', 'bnc'],
+    wiring: { bnc: { ch1: 'RC4', ch2: 'RC3' }, i2c: { tout: 'RB0' } },
+    goal: 'Lire le capteur DS1631 toutes les 0,5 s par le bus I2C et afficher la température sur le LCD.',
     notes: [
-      'MSSP en SPI maître : SCK = RC3, SDO = RC5 (SDI = RC4). Le MCP4921 reçoit aussi CS (RC6) et LDAC (RC7), actifs à 0.',
-      'Un mot de 16 bits = 2 octets : 4 bits de configuration (0111 = voie A, buffer, gain ×1, actif) puis 12 bits de valeur. Vout = 5 V × valeur / 4096.',
-      'Après chaque écriture dans SSPBUF, attendre SSPIF = 1 (fin de l\'octet) avant d\'écrire le suivant.',
-      'CH1 de l\'oscillo affiche Vout du MCP4921 : mets 100 ms/div.'
+      'RC3 = SCL et RC4 = SDA, les deux en entrée (TRISC3 = TRISC4 = 1) : c\'est le MSSP qui les pilote. SSPCON1 = 0x28, SSPADD = Fosc / (4 × 100 000) − 1 = 9.',
+      'Adresse : 1001 A2 A1 A0. Micro-switchs de la carte (1 = A2, 2 = A1, 3 = A0, ON = 1) : 011 → 0x4B, donc 0x96 en écriture et 0x97 en lecture.',
+      'Config 0x03 : 9 bits (0,5 °C), TOUT actif à 1, one-shot. En one-shot il faut renvoyer 0x51 avant chaque mesure, puis attendre 94 ms.',
+      'Oscillo : voie 1 = SDA, voie 2 = SCL (touche Ch 2 pour l\'afficher), 20 µs/, déclenchement Norm sur le front descendant de C1. Change la température dans l\'onglet INSTRUMENTS → Module I2C.'
     ],
-    defi: 'Génère un sinus avec une table de 32 valeurs, puis règle sa fréquence avec le potentiomètre.',
-    code: HEAD('tp6_spi.c', 'génère un triangle 0 -> 5 V sur Vout du MCP4921 (bus SPI)', ['RC3 (SCK) -> SCK, RC5 (SDO) -> SDI du MCP4921', 'RC6 -> CS, RC7 -> LDAC', 'Vout du MCP4921 -> oscilloscope CH1']) + `
-#define CS   PORTCbits.RC6    // chip select du MCP4921 (actif à 0)
-#define LDAC PORTCbits.RC7    // recopie vers la sortie (actif à 0)
+    defi: 'Passe en 12 bits (config 0x0F) et affiche les seizièmes de degré. Faut-il changer la période de 0,5 s ?',
+    check: ({ bench: B }) => [['le DS1631 a reçu une demande de mesure', B.i2c.temp.temp !== 0xC400], ['le LCD affiche la température entière', lcdText(B).includes(String(Math.abs(Math.trunc(((B.i2c.temp.temp << 16) >> 24)))))]],
+    code: HEAD('Version_Temperature.c', 'lit la température du DS1631 toutes les 0,5 s et l\'affiche', [...LCD_CAB, ...I2C_CAB, 'TOUT -> RB0']) + `
+#define DS1631_W 0x96     // 1001 011 + 0 : écriture
+#define DS1631_R 0x97     // 1001 011 + 1 : lecture
 
-unsigned int valeur = 0;
-` + IT_VIDE + SUB_TITLE + `
-// envoie une valeur 12 bits au MCP4921 (2 octets)
-void mcp4921(unsigned int v)
+signed char temp_haut = 0;     // partie entière
+unsigned char temp_bas = 0;    // partie décimale (0x80 = 0,5 °C)
+` + TEMPO + LCD + I2C_LIB + `
+// 9 bits, one-shot, TOUT = 1 au-dessus de 24 °C et 0 en dessous de 22 °C
+void Init_DS1631(void)
 {
-    unsigned char haut, bas;
+    i2c_start();
+    i2c_write(DS1631_W);
+    i2c_write(0xAC);          // accès à la configuration
+    i2c_write(0x03);          // R1R0 = 00 (9 bits), POL = 1, 1SHOT = 1
+    i2c_stop();
+    tempo_ms(10);             // écriture en mémoire non volatile
 
-    PIR1bits.SSPIF = 0;
-    CS = 0;                       // début de la trame
+    i2c_start();
+    i2c_write(DS1631_W);
+    i2c_write(0xA1);          // seuil haut TH
+    i2c_write(24);
+    i2c_write(0x00);
+    i2c_stop();
+    tempo_ms(10);
 
-    haut = v / 256;               // 8 bits de poids fort
-    haut = haut & 0x0F;           // on garde les 4 bits de la donnée
-    haut = haut | 0x70;           // + 0111 : voie A, buffer, gain x1, actif
-    SSPBUF = haut;
-    while (PIR1bits.SSPIF == 0);  // attend la fin de l'envoi
-    PIR1bits.SSPIF = 0;
-
-    bas = v & 0x00FF;             // 8 bits de poids faible
-    SSPBUF = bas;
-    while (PIR1bits.SSPIF == 0);
-    PIR1bits.SSPIF = 0;
-
-    CS = 1;                       // fin de la trame
-    LDAC = 0;                     // impulsion sur LDAC : Vout se met à jour
-    LDAC = 1;
+    i2c_start();
+    i2c_write(DS1631_W);
+    i2c_write(0xA2);          // seuil bas TL
+    i2c_write(22);
+    i2c_write(0x00);
+    i2c_stop();
+    tempo_ms(10);
 }
 
-void init(void)
+// lance une mesure, attend, puis lit les deux octets
+void I2C_Temperature(signed char *donnee_haut, unsigned char *donnee_bas)
 {
-    TRISC = 0b00010000;           // RC4 (SDI) en entrée, le reste en sortie
-    LDAC = 1;
-    CS = 1;
-    SSPSTATbits.CKE = 1;          // donnée valide sur le front montant de SCK
-    SSPCON1 = 0x20;               // SSPEN = 1, SPI maître, horloge Fosc/4
+    i2c_start();
+    i2c_write(DS1631_W);
+    i2c_write(0x51);          // Start Convert T
+    i2c_stop();
+    tempo_ms(100);            // 93,75 ms maximum en 9 bits
+
+    i2c_start();
+    i2c_write(DS1631_W);
+    i2c_write(0xAA);          // Read Temperature
+    i2c_restart();
+    i2c_write(DS1631_R);
+    *donnee_haut = i2c_read(0);   // ACK : on veut encore un octet
+    *donnee_bas  = i2c_read(1);   // NACK : c'était le dernier
+    i2c_stop();
 }
-` + MAIN_TITLE + `void main(void)
+
+void afficher_temperature(void)
 {
-    init();
-    while (1)                     // triangle : on monte puis on descend
+    unsigned char t;
+    lcd_placer_curseur(2, 0);
+    if (temp_haut < 0) { lcd_char('-'); t = -temp_haut; }
+    else               { lcd_char('+'); t = temp_haut; }
+    lcd_char('0' + t / 10);
+    lcd_char('0' + t % 10);
+    lcd_char(',');
+    if (temp_bas & 0x80) lcd_char('5'); else lcd_char('0');
+    lcd_char(0xDF);           // symbole degré
+    lcd_char('C');
+}
+` + IT_VIDE + MAIN_TITLE + `void main(void)
+{
+    init_lcd_ports();
+    lcd_init();
+    lcd_cmd(0b00001100);      // curseur caché
+    lcd_string("Temperature");
+    i2c_init();
+    Init_DS1631();
+
+    while (1)
     {
-        while (valeur < 0x0FF0) { mcp4921(valeur); valeur += 16; }
-        while (valeur > 0)      { mcp4921(valeur); valeur -= 16; }
+        I2C_Temperature(&temp_haut, &temp_bas);
+        afficher_temperature();
+        tempo_ms(400);        // 100 + 400 = 0,5 s
     }
 }
 `
   },
   {
-    id: 'libre', title: 'Banc libre', icon: '+', free: true, modules: ['seg7', 'lcd', 'keypad', 'buttons', 'switches', 'pots', 'buzzer', 'dac', 'gbf', 'bnc'],
-    goal: 'Page blanche : ouvre tes propres fichiers .c (bouton ⇪), choisis tes modules et câble comme tu veux.',
+    id: 'i2ch', title: 'TP6 · I2C : horloge', icon: '⏲', modules: ['lcd', 'i2c', 'bnc'],
+    wiring: { bnc: { ch1: 'RC4', ch2: 'RC3', ch3: 'RB1' }, i2c: { sqw: 'RB1' } },
+    goal: 'Mettre le DS1307 à l\'heure, sortir 1 Hz sur SQW et afficher minutes et secondes.',
+    notes: [
+      'Adresse fixe du DS1307 : 1101000 → 0xD0 en écriture, 0xD1 en lecture. Il ne dépasse pas 100 kHz.',
+      'Les registres sont en BCD : 45 secondes s\'écrit 0x45. Le bit 7 des secondes (CH) arrête l\'horloge : il doit être à 0.',
+      'Registre 0x07 = 0x10 : SQW activée à 1 Hz. Les secondes changent sur le front descendant de SQW.',
+      'Lecture : START, 0xD0, adresse du registre, START répété, 0xD1, octets (ACK sauf le dernier), STOP.'
+    ],
+    defi: 'Relie SQW à INT1 (RB1) et rafraîchis l\'affichage dans l\'interruption au lieu d\'attendre 0,5 s.',
+    check: ({ bench: B }) => [['l\'horloge tourne (CH = 0)', B.i2c.rtc.running()], ['SQW sort 1 Hz', B.i2c.rtc.sqwF() === 1], ['le LCD affiche les minutes', lcdText(B).includes((B.i2c.rtc.r[1] & 0x7F).toString(16).padStart(2, '0'))]],
+    code: HEAD('Version_Horloge.c', 'met le DS1307 à l\'heure puis affiche minutes et secondes', [...LCD_CAB, ...I2C_CAB, 'SQW/OUT -> RB1']) + `
+#define DS1307_W 0xD0
+#define DS1307_R 0xD1
+
+unsigned char secondes = 0;    // en BCD
+unsigned char minutes = 0;     // en BCD
+` + TEMPO + LCD + I2C_LIB + `
+// mardi 05/01/2027, 08:29:45, SQW à 1 Hz
+void Init_DS1307(void)
+{
+    i2c_start();
+    i2c_write(DS1307_W);
+    i2c_write(0x00);          // premier registre : les suivants s'enchaînent
+    i2c_write(0x45);          // secondes, CH = 0 : l'horloge démarre
+    i2c_write(0x29);          // minutes
+    i2c_write(0x08);          // heures, mode 24 h
+    i2c_write(0x02);          // jour de la semaine
+    i2c_write(0x05);          // date
+    i2c_write(0x01);          // mois
+    i2c_write(0x27);          // année
+    i2c_write(0x10);          // contrôle : SQWE = 1, 1 Hz
+    i2c_stop();
+}
+
+void I2C_secondes_minutes(unsigned char *s, unsigned char *m)
+{
+    i2c_start();
+    i2c_write(DS1307_W);
+    i2c_write(0x00);          // on se place sur les secondes
+    i2c_restart();
+    i2c_write(DS1307_R);
+    *s = i2c_read(0);
+    *m = i2c_read(1);
+    i2c_stop();
+}
+
+// affiche un octet BCD sur deux chiffres
+void lcd_bcd(unsigned char v)
+{
+    lcd_char('0' + (v >> 4));
+    lcd_char('0' + (v & 0x0F));
+}
+` + IT_VIDE + MAIN_TITLE + `void main(void)
+{
+    init_lcd_ports();
+    lcd_init();
+    lcd_cmd(0b00001100);
+    i2c_init();
+    Init_DS1307();
+
+    while (1)
+    {
+        I2C_secondes_minutes(&secondes, &minutes);
+        lcd_placer_curseur(1, 0);
+        lcd_bcd(minutes);
+        lcd_char(':');
+        lcd_bcd(secondes & 0x7F);
+        tempo_ms(500);
+    }
+}
+`
+  },
+  {
+    id: 'i2cm', title: 'TP6 · I2C : mémoire et LED', icon: '▦', modules: ['i2c', 'bnc'],
+    wiring: { bnc: { ch1: 'RC4', ch2: 'RC3' } },
+    goal: 'Écrire 4 octets dans la 24LC256 (EPROM.1), les relire et les afficher sur les 8 LED de l\'extension E/S.1.',
+    notes: [
+      'EPROM.1 : 1010 011 → 0xA6 / 0xA7. EPROM.2 : 1010 100 → 0xA8 / 0xA9. L\'adresse mémoire tient sur 2 octets, poids fort d\'abord.',
+      'Après le STOP, la mémoire écrit pendant 5 ms au plus et ne répond plus (NACK). On attend, ou on redemande son adresse jusqu\'à l\'ACK.',
+      'E/S.1 est un MCP23008 (0100 000 → 0x40) : registre 0x00 = IODIR (0 = sortie), 0x09 = GPIO. E/S.2 est un PCF8574A (0111 000 → 0x70) : un seul octet, sans registre.',
+      'Une page fait 64 octets : une écriture qui dépasse revient au début de la page.'
+    ],
+    defi: 'Allume une LED différente selon la température (DS1631) : 8 seuils = 8 alarmes, comme dans la partie L du TP.',
+    check: ({ bench: B }) => [['4 octets écrits dans EPROM.1', B.i2c.ee1.last !== null && B.i2c.ee1.d.slice(B.i2c.ee1.last, B.i2c.ee1.last + 4).some(v => v !== 0xFF)], ['les LED de E/S.1 sont en sortie', B.i2c.es1.r[0] === 0]],
+    code: HEAD('Version_Sauvegarde.c', 'écrit 4 octets dans la 24LC256, les relit et les montre sur les LED', I2C_CAB) + `
+#define EE1_W 0xA6      // EPROM.1 : 1010 011
+#define EE1_R 0xA7
+#define ES1_W 0x40      // MCP23008 : 0100 000
+
+const unsigned char motif[4] = {0x81, 0x42, 0x24, 0x18};
+unsigned char relu[4];
+unsigned char absent = 0;     // passe à 1 si un composant ne répond pas
+` + TEMPO + I2C_LIB + `
+void eeprom_ecrire(unsigned int adresse, const unsigned char *t, unsigned char n)
+{
+    unsigned char i;
+    i2c_start();
+    absent = i2c_write(EE1_W);
+    i2c_write(adresse >> 8);      // poids fort
+    i2c_write(adresse & 0xFF);    // poids faible
+    for (i = 0; i < n; i++) i2c_write(t[i]);
+    i2c_stop();
+    tempo_ms(6);                  // la mémoire écrit (5 ms max)
+}
+
+void eeprom_lire(unsigned int adresse, unsigned char *t, unsigned char n)
+{
+    unsigned char i;
+    i2c_start();
+    i2c_write(EE1_W);
+    i2c_write(adresse >> 8);
+    i2c_write(adresse & 0xFF);
+    i2c_restart();
+    i2c_write(EE1_R);
+    for (i = 0; i < n; i++) t[i] = i2c_read(i == n - 1);   // NACK sur le dernier
+    i2c_stop();
+}
+
+void es1_ecrire(unsigned char registre, unsigned char valeur)
+{
+    i2c_start();
+    i2c_write(ES1_W);
+    i2c_write(registre);
+    i2c_write(valeur);
+    i2c_stop();
+}
+` + IT_VIDE + MAIN_TITLE + `void main(void)
+{
+    unsigned char i;
+    i2c_init();
+    es1_ecrire(0x00, 0x00);       // IODIR : 8 sorties
+    eeprom_ecrire(0x0010, motif, 4);
+    eeprom_lire(0x0010, relu, 4);
+
+    while (1)
+    {
+        for (i = 0; i < 4; i++)
+        {
+            es1_ecrire(0x09, relu[i]);   // GPIO : les LED
+            tempo_ms(250);
+        }
+    }
+}
+`
+  },
+  {
+    id: 'ctp1', ctp: 'timer', title: 'CTP · Timer', modules: ['bnc'], wiring: { bnc: { ch1: 'RC0' } },
+    goal: 'Entraînement : régler un timer. Le temps demandé change à chaque tirage.', notes: [], code: '',
+  },
+  {
+    id: 'ctp2', ctp: 'pwm', title: 'CTP · PWM T et Th', modules: ['bnc'], wiring: { bnc: { ch1: 'RC2' } },
+    goal: 'Entraînement : régler la période T et le niveau haut Th d\'un PWM.', notes: [], code: '',
+  },
+  {
+    id: 'ctp3', ctp: 'trame', title: 'CTP · Trame I2C', modules: ['i2c', 'bnc'], wiring: { bnc: { ch1: 'RC4', ch2: 'RC3' } },
+    goal: 'Entraînement : capturer une trame I2C à l\'oscilloscope et la lire.', notes: [], code: '',
+  },
+  {
+    id: 'ctp4', ctp: 'adc', title: 'CTP · Mesure analogique', modules: ['lcd', 'pots', 'bnc'], wiring: { pots: { pot0: 'RA0', pot1: 'RA1', pot2: 'RA3', pot3: 'RA5' }, bnc: { ch1: 'RC0' } },
+    goal: 'Exercice complet : mesurer une tension à intervalle régulier et l\'afficher.', notes: [], code: '', given: TEMPO + LCD,
+  },
+  {
+    id: 'ctp5', ctp: 'freq', title: 'CTP · Fréquence ou période', modules: ['lcd', 'gbf', 'bnc'], wiring: { bnc: { ch1: 'RB0' } },
+    goal: 'Exercice complet : mesurer le signal du GBF et l\'afficher.', notes: [], code: '', given: TEMPO + LCD,
+  },
+  {
+    id: 'ctp6', ctp: 'moteur', title: 'CTP · PWM et potentiomètre', modules: ['pots', 'bnc'], wiring: { pots: { pot0: 'RA0' }, bnc: { ch1: 'RC2' } },
+    goal: 'Exercice complet : régler un PWM avec un potentiomètre.', notes: [], code: '', given: '',
+  },
+  {
+    id: 'ctp7', ctp: 'chrono', title: 'CTP · Compteur et boutons', modules: ['seg7', 'buttons', 'bnc'], wiring: { bnc: { ch1: 'RC0' } },
+    goal: 'Exercice complet : compteur sur 7 segments avec départ, arrêt et remise à zéro.', notes: [], code: '', given: SEG_DEFS + SEG_FUNCS,
+  },
+  {
+    id: 'ctp8', ctp: 'piano', title: 'CTP · Clavier et buzzer', modules: ['keypad', 'buzzer', 'bnc'], wiring: { bnc: { ch1: 'RC2' } },
+    goal: 'Exercice complet : jouer une note par touche.', notes: [], code: '', given: CLAVIER,
+  },
+  {
+    id: 'ctp9', ctp: 'i2cx', title: 'CTP · Thermomètre I2C', modules: ['lcd', 'i2c', 'bnc'], wiring: { bnc: { ch1: 'RC4', ch2: 'RC3' } },
+    goal: 'Exercice complet : trouver l\'adresse du capteur, le régler et afficher la température.', notes: [], code: '', given: TEMPO + LCD + I2C_LIB,
+  },
+  {
+    id: 'ctp10', ctp: 'synthese', title: 'CTP · Ventilateur', modules: ['i2c', 'bnc'], wiring: { bnc: { ch1: 'RC0', ch2: 'RC2' } },
+    goal: 'Exercice complet : timer, PWM et I2C dans le même programme.', notes: [], code: '', given: TEMPO + I2C_LIB,
+  },
+  {
+    id: 'ctp11', ctp: 'alarme', title: 'CTP · Alarme de température', modules: ['i2c', 'buzzer', 'buttons', 'bnc'], wiring: { bnc: { ch1: 'RC0', ch2: 'RC2' } },
+    goal: 'Exercice nouveau, pas fait en TP : timer, I2C, PWM et bouton.', notes: [], code: '', given: I2C_LIB,
+  },
+  {
+    id: 'ctp12', ctp: 'radar', title: 'CTP · Radar de recul', modules: ['pots', 'buzzer', 'bnc'], wiring: { pots: { pot0: 'RA0' }, bnc: { ch1: 'RC2' } },
+    goal: 'Exercice nouveau, pas fait en TP : timer, tension et PWM.', notes: [], code: '', given: '',
+  },
+  {
+    id: 'ctp13', ctp: 'vumetre', title: 'CTP · Vumètre à LED', modules: ['pots', 'i2c', 'bnc'], wiring: { pots: { pot0: 'RA0' }, bnc: { ch1: 'RC0' } },
+    goal: 'Exercice nouveau, pas fait en TP : timer, tension et I2C.', notes: [], code: '', given: I2C_LIB,
+  },
+  {
+    id: 'ctp14', ctp: 'servo', title: 'CTP · Servomoteur', modules: ['pots', 'bnc'], wiring: { pots: { pot0: 'RA0' }, bnc: { ch1: 'RC0' } },
+    goal: 'Exercice nouveau, pas fait en TP : T et Th fabriqués avec un timer, et tension.', notes: [], code: '', given: '',
+  },
+  {
+    id: 'ctp15', ctp: 'minuteur', title: 'CTP · Minuteur', modules: ['seg7', 'buttons', 'buzzer', 'bnc'], wiring: { bnc: { ch1: 'RC2' } },
+    goal: 'Exercice nouveau, pas fait en TP : timer, 7 segments, bouton et PWM.', notes: [], code: '', given: SEG_DEFS + SEG_FUNCS,
+  },
+  {
+    id: 'ctp16', ctp: 'tours', title: 'CTP · Compte-tours', modules: ['seg7', 'gbf', 'buzzer', 'bnc'], wiring: { bnc: { ch1: 'RB0', ch2: 'RC2' } },
+    goal: 'Exercice nouveau, pas fait en TP : timer, impulsions, 7 segments et PWM.', notes: [], code: '', given: SEG_DEFS + SEG_FUNCS,
+  },
+  {
+    id: 'ctp17', ctp: 'memoire', title: 'CTP · Boîte noire', modules: ['lcd', 'i2c', 'buttons', 'bnc'], wiring: { bnc: { ch1: 'RC4', ch2: 'RC3' } },
+    goal: 'Exercice nouveau, pas fait en TP : deux composants I2C, boutons et LCD.', notes: [], code: '', given: TEMPO + LCD + I2C_LIB,
+  },
+  {
+    id: 'ctp18', ctp: 'reveil', title: 'CTP · Réveil', modules: ['lcd', 'i2c', 'buzzer', 'bnc'], wiring: { bnc: { ch1: 'RC2' } },
+    goal: 'Exercice nouveau, pas fait en TP : horloge I2C, LCD et PWM.', notes: [], code: '', given: TEMPO + LCD + I2C_LIB,
+  },
+  {
+    id: 'libre', title: 'Banc libre', icon: '+', free: true, modules: ['seg7', 'lcd', 'keypad', 'buttons', 'switches', 'pots', 'buzzer', 'i2c', 'gbf', 'bnc'],
+    goal: 'Page blanche : ouvre tes propres fichiers .c (dans MPLAB X, menu PIC Lab), choisis tes modules et câble comme tu veux.',
     notes: [
       'Aucun câblage imposé : branche les fils et les nappes selon ton programme.',
       'Ajoute ou retire des modules avec le bouton + en bas à droite de la scène 3D.'
@@ -1093,9 +1428,10 @@ void main(void)
 `;
 }
 for (const L of LESSONS) {
-  if (L.free) { L.solution = null; L.code = squelette(L, null); }
+  if (L.ctp === 'trame') { L.solution = null; L.code = '// Rien à coder dans cet exercice : le PIC envoie tout seul une trame mystère.\n// Lance, puis lis la trame sur l\'oscilloscope (touches Ch 1 et Ch 2).\n'; }
+  else if (L.free || L.ctp) { L.solution = null; L.code = squelette(L, null); if (L.given) L.code = L.code.replace('void init(void);\n', 'void init(void);\n\n// ---------- fonctions données (celles des TP) ----------' + L.given); }
   else { L.solution = L.code; L.code = squelette(L, L.solution); }
 }
 LESSONS.unshift(...LESSONS.splice(LESSONS.findIndex(l => l.free), 1));
 
-export { LESSONS, DEFAULT_WIRING };
+export { LESSONS, DEFAULT_WIRING, I2C_LIB, TEMPO, LCD, CLAVIER, SEG_DEFS, SEG_FUNCS };

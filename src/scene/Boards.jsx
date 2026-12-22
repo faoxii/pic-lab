@@ -3,10 +3,11 @@ import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import { Html, RoundedBox, Edges } from '@react-three/drei';
 import { useStore, engine, pinName } from '../state.js';
-import { PIC, PIC_PORTS, MODS, P, TOP, SIG_LABEL } from '../layout.js';
+import { PIC, PIC_PORTS, MODS, FACE, LINK, P, TOP, SIG_LABEL } from '../layout.js';
+import Instrument from './Instrument.jsx';
 import { picTexture, modTexture, makeLcd, labelTexture } from '../textures.js';
-import { drawScope, fmtF } from '../scope.js';
-import { Pcb, HeaderPin, RibbonConn, Box, INK } from './parts.jsx';
+import I2CModule from './I2CModule.jsx';
+import { Pcb, HeaderPin, Headers, Many, legMat, RibbonConn, Box, INK } from './parts.jsx';
 import { pick, targets } from '../interact.js';
 import PICM from '../engine/machine.js';
 const { PORTS, PMASK, KEY_LAYOUTS } = PICM;
@@ -18,6 +19,7 @@ function pinStateText(p) {
   return `sortie à ${pic.lat[P_] >> b & 1}`;
 }
 // ---------------- Carte processeur ----------------
+const picLeg = new THREE.BoxGeometry(0.12, 0.24, 0.22);
 export function PicBoard() {
   const tex = useMemo(() => picTexture(), []);
   const wv = useStore(s => s.wv);
@@ -48,6 +50,7 @@ export function PicBoard() {
     <group>
       <Pcb w={PIC.w} d={PIC.d} texture={tex} />
       {/* barrettes + LED d'état */}
+      <Headers at={pins.map(p => { const h = PIC_PORTS[PORTS[p >> 3]]; return [h.x0 + (p & 7) * P, h.z]; })} />
       {pins.map(p => {
         const P_ = PORTS[p >> 3], b = p & 7, h = PIC_PORTS[P_], x = h.x0 + b * P, z = h.z;
         const ledZ = z + (z < 0 ? 1.05 : -1.05);
@@ -61,6 +64,7 @@ export function PicBoard() {
           </group>
         );
       })}
+      {[-3.2, 3.2].map(z => <mesh key={z} material={jackM} position={[-7.7, TOP + 0.3, z]}><cylinderGeometry args={[0.09, 0.09, 0.6, 10]} /></mesh>)}
       {/* connecteurs nappe */}
       {PORTS.map((P_, i) => {
         const c = PIC_PORTS[P_].conn; let n = 0; for (let b = 0; b < 8; b++) if (PMASK[i] >> b & 1) n++;
@@ -71,9 +75,7 @@ export function PicBoard() {
         <Box args={[5.8, 0.5, 1.7]} position={[0, 0.3, 0]} color="#161616" />
         <mesh position={[0, 0.56, 0]} rotation-x={-Math.PI / 2}><planeGeometry args={[3.6, 3.6 / chipTex.aspect]} /><meshBasicMaterial map={chipTex.texture} /></mesh>
         <mesh position={[-2.6, 0.56, 0]} rotation-x={-Math.PI / 2}><circleGeometry args={[0.18, 16]} /><meshBasicMaterial color="#333" /></mesh>
-        {Array.from({ length: 20 }, (_, i) => [-2.7 + i * 0.284]).flatMap(([x], i) => [
-          <mesh key={'a' + i} position={[x, 0.12, 0.92]}><boxGeometry args={[0.12, 0.24, 0.22]} /><meshStandardMaterial color="#c8cdd2" metalness={0.8} roughness={0.3} /></mesh>,
-          <mesh key={'b' + i} position={[x, 0.12, -0.92]}><boxGeometry args={[0.12, 0.24, 0.22]} /><meshStandardMaterial color="#c8cdd2" metalness={0.8} roughness={0.3} /></mesh>])}
+        <Many at={Array.from({ length: 40 }, (_, i) => [-2.7 + (i % 20) * 0.284, 0.12, i < 20 ? 0.92 : -0.92])} geometry={picLeg} material={legMat} />
       </group>
       {/* quartz, condensateurs, régulateur, LED, borniers */}
       <RoundedBox args={[1.2, 0.45, 0.5]} radius={0.2} position={[-6.4, TOP + 0.25, -1.0]}><meshStandardMaterial color="#d9dde0" metalness={0.85} roughness={0.25} /></RoundedBox>
@@ -137,14 +139,24 @@ function Seg7Visual() {
     </group>
   );
 }
-function LcdVisual() {
+// Petites pièces communes aux cartes : borniers 5 V orange et picots GND
+const Power = ({ x, z }) => <group position={[x, TOP, z]}><Box args={[1.5, 0.75, 0.9]} position={[0, 0.38, 0]} color="#e8791e" />{[-0.35, 0.35].map(d => <mesh key={d} material={jackM} position={[d, 0.77, 0]}><cylinderGeometry args={[0.19, 0.19, 0.04, 16]} /></mesh>)}</group>;
+const Gnd = ({ x, z }) => <mesh material={jackM} position={[x, TOP + 0.2, z]}><boxGeometry args={[0.16, 0.4, 0.26]} /></mesh>;
+const Screws = ({ at, y }) => at.map(([x, z]) => <mesh key={x + ',' + z} material={jackM} position={[x, y, z]}><cylinderGeometry args={[0.2, 0.2, 0.12, 16]} /></mesh>);
+const solder = new THREE.SphereGeometry(0.13, 10, 6);
+function LcdVisual() { // d'après la photo du TP : écran bleu, nappe à gauche, potentiomètre de contraste
   const lcd = useMemo(() => makeLcd(), []);
   useFrame(() => { lcd.draw(engine.bench.lcd, !!engine.sim); });
   return (
-    <group position={[0, TOP, 1.1]}>
-      <Box args={[11.8, 0.6, 4.6]} position={[0, 0.3, 0]} color="#16261a" />
-      <mesh position={[0, 0.61, 0]} rotation-x={-Math.PI / 2}><planeGeometry args={[10.6, 10.6 * lcd.texture.image.height / lcd.texture.image.width]} /><meshBasicMaterial map={lcd.texture} toneMapped={false} /></mesh>
-      <mesh position={[5.3, 0.2, -2.9]}><cylinderGeometry args={[0.3, 0.3, 0.4, 16]} /><meshStandardMaterial color="#2f6fd0" /></mesh>
+    <group>
+      <group position={[1.1, TOP, -0.3]}>
+        <Box args={[10.4, 0.14, 4.7]} position={[0, 0.42, 0]} color="#1f7f49" /><Box args={[9.2, 0.42, 3.1]} position={[0, 0.7, 0.1]} color="#0d0e10" />
+        <mesh position={[0, 0.92, 0.1]} rotation-x={-Math.PI / 2}><planeGeometry args={[8.2, 8.2 * lcd.texture.image.height / lcd.texture.image.width]} /><meshBasicMaterial map={lcd.texture} toneMapped={false} /></mesh>
+        <Screws y={0.53} at={[[-4.9, -2.05], [4.9, -2.05], [-4.9, 2.05], [4.9, 2.05]]} />
+        <Many at={Array.from({ length: 16 }, (_, i) => [-4.3 + i * 0.37, 0.52, -2.05])} geometry={solder} material={jackM} />
+      </group>
+      <Box args={[0.8, 0.45, 0.8]} position={[-4.95, TOP + 0.22, 0.95]} color="#1f5fc4" /><mesh position={[-4.95, TOP + 0.75, 0.95]}><cylinderGeometry args={[0.16, 0.16, 0.6, 14]} /><meshStandardMaterial color="#e9ebec" /></mesh>
+      <Power x={-3.6} z={-5.3} /><Power x={5.1} z={-5.2} /><Gnd x={-3.9} z={2.75} /><Gnd x={3.4} z={3.2} />
     </group>
   );
 }
@@ -152,26 +164,31 @@ function useHold() {
   const controls = useThree(s => s.controls);
   return (on) => { if (controls) controls.enabled = !on; };
 }
-const keyTexCache = {};
+const keyTexCache = {}, KX = 1.35, KZ = -1.9; // centre de la platine sur la carte
 function KeypadVisual() {
   const layout = KEY_LAYOUTS.std;
   const refs = useRef({});
   const hold = useHold();
-  useFrame(() => { for (const k in refs.current) { const m = refs.current[k]; if (m) m.position.y = TOP + (engine.bench.keys.has(k) ? 0.18 : 0.32); } });
+  useFrame(() => { for (const k in refs.current) { const m = refs.current[k]; if (m) m.position.y = TOP + (engine.bench.keys.has(k) ? 0.32 : 0.48); } });
   return (
     <group>
-      <Box args={[8.2, 0.25, 8.2]} position={[0, TOP + 0.12, 1.1]} color="#232323" />
+      {/* platine : cadre noir, plaque claire dessous, 4 vis, réseaux de 10 kΩ, petit circuit soudé */}
+      <Box args={[7.5, 0.1, 7.1]} position={[KX, TOP + 0.07, KZ]} color="#9aa09f" edges={false} /><Box args={[7.1, 0.22, 6.7]} position={[KX, TOP + 0.2, KZ]} color="#1b1c1e" />
+      <Screws y={TOP + 0.33} at={[-1, 1].flatMap(a => [-1, 1].map(b => [KX + a * 3.3, KZ + b * 3.1]))} />
+      <Box args={[0.2, 0.42, 1.7]} position={[-2.85, TOP + 0.21, -2.1]} color="#e0a02c" edges={false} /><Box args={[1.7, 0.42, 0.2]} position={[0.7, TOP + 0.21, 3]} color="#e0a02c" edges={false} />
+      <Box args={[4.2, 0.08, 0.75]} position={[1.75, TOP + 0.05, 2.15]} color="#a89a72" edges={false} /><Many at={Array.from({ length: 8 }, (_, i) => [0.35 + i * 0.4, TOP + 0.12, 2.15])} geometry={solder} material={jackM} />
+      <Power x={-3.1} z={-6.35} /><Power x={2.6} z={-6.35} /><Gnd x={-3.9} z={-3.75} /><Gnd x={-3.9} z={-0.4} /><Gnd x={-1.1} z={4.2} /><Gnd x={2.9} z={4.3} />
       {layout.flatMap((rowK, r) => rowK.map((lab, c) => {
-        const k = r + ',' + c; const tx = keyTexCache[lab] || (keyTexCache[lab] = labelTexture(lab, { bg: '#2c2c2c', fg: '#f2f2f2', size: 60 }));
+        const k = r + ',' + c; const tx = keyTexCache[lab] || (keyTexCache[lab] = labelTexture(lab, { bg: '#f3f2ee', fg: '#141414', size: 60 }));
         const down = e => { e.stopPropagation(); engine.bench.keys.add(k); hold(true); e.target.setPointerCapture?.(e.pointerId); engine.sim?.pic.inputsChanged(); };
         const up = e => { engine.bench.keys.delete(k); hold(false); engine.sim?.pic.inputsChanged(); };
         return (
-          <group key={k} ref={el => refs.current[k] = el} position={[-2.85 + c * 1.9, TOP + 0.32, -1.75 + r * 1.9]}>
-            <RoundedBox args={[1.6, 0.4, 1.6]} radius={0.12} onPointerDown={down} onPointerUp={up} onPointerLeave={up}
+          <group key={k} ref={el => refs.current[k] = el} position={[KX + (c - 1.5) * 1.6, TOP + 0.48, KZ + (r - 1.5) * 1.5]}>
+            <RoundedBox args={[1.12, 0.4, 1.05]} radius={0.1} onPointerDown={down} onPointerUp={up} onPointerLeave={up}
               onPointerOver={() => document.body.style.cursor = 'pointer'} onPointerOut={() => document.body.style.cursor = ''}>
-              <meshStandardMaterial color="#2c2c2c" roughness={0.5} />
+              <meshStandardMaterial color="#f3f2ee" roughness={0.45} />
             </RoundedBox>
-            <mesh position={[0, 0.205, 0]} rotation-x={-Math.PI / 2}><planeGeometry args={[0.8 * tx.aspect, 0.8]} /><meshBasicMaterial map={tx.texture} transparent /></mesh>
+            <mesh position={[0, 0.205, 0]} rotation-x={-Math.PI / 2}><planeGeometry args={[0.72 * tx.aspect, 0.72]} /><meshBasicMaterial map={tx.texture} transparent /></mesh>
           </group>
         );
       }))}
@@ -202,7 +219,7 @@ function ButtonsVisual() {
 }
 function SwitchesVisual() {
   const levers = useRef([]);
-  useFrame(() => levers.current.forEach((m, i) => { if (m) { const t = engine.bench.sw[i] ? -0.5 : 0.5; m.rotation.x += (t - m.rotation.x) * 0.3; } }));
+  useFrame(({ invalidate }) => levers.current.forEach((m, i) => { if (m) { const t = engine.bench.sw[i] ? -0.5 : 0.5; if (Math.abs(t - m.rotation.x) > 0.002) invalidate(); m.rotation.x += (t - m.rotation.x) * 0.3; } }));
   return (
     <group>
       {[0, 1, 2, 3].map(i => (
@@ -244,40 +261,6 @@ function PotsVisual() {
   );
 }
 
-function GbfVisual() {
-  const disp = useMemo(() => { const c = document.createElement('canvas'); c.width = 512; c.height = 160; const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return { c, t, key: '' }; }, []);
-  useFrame(() => {
-    const g = engine.bench.gbf, k = g.f + g.wave + g.duty; if (k === disp.key) return; disp.key = k;
-    const x = disp.c.getContext('2d'); x.fillStyle = '#0d1f2a'; x.fillRect(0, 0, 512, 160);
-    x.fillStyle = '#5fe0ff'; x.font = '700 72px "JetBrains Mono", monospace'; x.fillText(fmtF(g.f), 24, 92);
-    x.font = '600 34px "JetBrains Mono", monospace'; x.fillStyle = '#8fb8c8'; x.fillText({ square: '⊓ CARRÉ TTL', sine: '∿ SINUS 0-5V', triangle: '⋀ TRIANGLE' }[g.wave], 24, 140);
-    disp.t.needsUpdate = true;
-  });
-  return (
-    <group position={[0, TOP, -0.6]}>
-      <Box args={[8, 3, 4.6]} position={[0, 1.5, 0]} color="#e8e2d2" />
-      <mesh position={[-1.4, 2.0, 2.31]}><planeGeometry args={[4.4, 1.375]} /><meshBasicMaterial map={disp.t} toneMapped={false} /></mesh>
-      <mesh position={[2.4, 2.0, 2.4]} rotation-x={Math.PI / 2}><cylinderGeometry args={[0.6, 0.6, 0.35, 24]} /><meshStandardMaterial color="#333" /></mesh>
-      <mesh position={[2.4, 0.8, 2.4]} rotation-x={Math.PI / 2}><cylinderGeometry args={[0.32, 0.32, 0.4, 16]} /><meshStandardMaterial color="#c9ccd0" metalness={0.8} roughness={0.3} /></mesh>
-      <mesh position={[-2.6, 0.8, 2.35]}><boxGeometry args={[2.2, 0.4, 0.12]} /><meshStandardMaterial color="#2f6fd0" /></mesh>
-    </group>
-  );
-}
-function ScopeVisual() {
-  const scr = useMemo(() => { const c = document.createElement('canvas'); c.width = 640; c.height = 384; const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return { c, t, last: 0 }; }, []);
-  useFrame(() => { const n = performance.now(); if (n - scr.last < 70) return; scr.last = n; drawScope(scr.c, useStore.getState().scope, true); scr.t.needsUpdate = true; });
-  return (
-    <group>
-      <group position={[0, TOP, -1.3]}>
-        <Box args={[11, 5.4, 4.8]} position={[0, 2.7, 0]} color="#d9d6cc" />
-        <mesh position={[-1.3, 2.9, 2.41]}><planeGeometry args={[6.5, 3.9]} /><meshBasicMaterial map={scr.t} toneMapped={false} /></mesh>
-        {[[3.4, 3.9], [4.5, 3.9], [3.4, 2.6], [4.5, 2.6]].map(([x, y], i) => <mesh key={i} position={[x, y, 2.45]} rotation-x={Math.PI / 2}><cylinderGeometry args={[0.38, 0.38, 0.3, 20]} /><meshStandardMaterial color="#2b2b2b" /></mesh>)}
-        {[3.4, 4.5].map((x, i) => <mesh key={'b' + i} position={[x, 1.2, 2.5]} rotation-x={Math.PI / 2}><cylinderGeometry args={[0.3, 0.3, 0.4, 16]} /><meshStandardMaterial color={i ? '#3fd6e8' : '#f2d230'} metalness={0.4} /></mesh>)}
-      </group>
-      {[-1.6, 1.6].map((x, i) => <mesh key={i} position={[x, TOP + 0.35, 2.3]} rotation-x={Math.PI / 2}><cylinderGeometry args={[0.35, 0.35, 0.7, 16]} /><meshStandardMaterial color="#c9ccd0" metalness={0.85} roughness={0.25} /></mesh>)}
-    </group>
-  );
-}
 function BuzzerVisual() {
   const ring = useRef();
   useFrame(() => { const f = engine.sim ? engine.bench.buzFreq(engine.sim.pic) : 0; if (ring.current) { ring.current.emissiveIntensity = f > 0 ? 0.6 + 0.4 * Math.sin(performance.now() / 40) : 0; } });
@@ -288,39 +271,39 @@ function BuzzerVisual() {
     </group>
   );
 }
-function DacVisual() {
-  const tx = useMemo(() => labelTexture('MCP4921', { bg: '#151515', fg: '#d0d0d0', size: 34 }), []);
-  const v = useRef();
-  useFrame(() => { if (v.current) { const h = 0.05 + engine.bench.dac.vout / 5 * 1.6; v.current.scale.y = h; v.current.position.y = h / 2; } });
-  return (
-    <group position={[0, TOP, 0.6]}>
-      <Box args={[2.4, 0.45, 1.3]} position={[-1, 0.22, 0]} color="#151515" />
-      <mesh position={[-1, 0.46, 0]} rotation-x={-Math.PI / 2}><planeGeometry args={[2, 2 / tx.aspect]} /><meshBasicMaterial map={tx.texture} /></mesh>
-      {Array.from({ length: 4 }, (_, i) => [-1.9 + i * 0.6]).flatMap(([x], i) => [
-        <mesh key={'a' + i} position={[x, 0.1, 0.72]}><boxGeometry args={[0.12, 0.2, 0.2]} /><meshStandardMaterial color="#c8cdd2" metalness={0.8} /></mesh>,
-        <mesh key={'b' + i} position={[x, 0.1, -0.72]}><boxGeometry args={[0.12, 0.2, 0.2]} /><meshStandardMaterial color="#c8cdd2" metalness={0.8} /></mesh>])}
-      <group position={[2.4, 0, 0]}><mesh ref={v} position={[0, 0, 0]}><boxGeometry args={[0.6, 1, 0.6]} /><meshStandardMaterial color="#2fd4bd" emissive="#2fd4bd" emissiveIntensity={0.6} /></mesh></group>
-    </group>
-  );
+// Module BNC : barrettes CHANNEL 1 à 4 et prises BNC debout
+const jackM = new THREE.MeshStandardMaterial({ color: '#cfd2d4', metalness: 0.85, roughness: 0.28 });
+export function BncBoard({ slot }) {
+  const M = MODS.bncm, tex = useMemo(() => modTexture('bncm'), []), glow = useStore(s => s.pending?.type === 'pic'); useStore(s => s.wv);
+  return <group position={[slot.x, 0, slot.z]}>
+    <Pcb w={M.w} d={M.d} texture={tex} /><Headers at={[...Object.values(M.pins), [0, -0.4]]} />
+    {Object.entries(M.pins).map(([s, [x, z]], i) => <HeaderPin key={s} x={x} z={z} id={`mod:bnc:${s}`} glow={glow && LINK[i] === 'bnc'}
+      hint={() => { if (LINK[i] !== 'bnc') return `${SIG_LABEL(s)} : la voie ${i + 1} utilise une sonde (choix dans INSTRUMENTS)`; const p = engine.bench.wiring.bnc[s]; return `${SIG_LABEL(s)} (Module BNC) — ${engine.bench.scopeSrc[s] === 'gbf' ? 'voie prise par le GBF' : p === null ? 'non branché : clique puis choisis une broche du PIC' : 'relié à ' + pinName(p) + ' · clic pour débrancher'}`; }}
+      onPick={() => { if (LINK[i] !== 'bnc') useStore.getState().setLink(i, 'bnc'); pick(targets.mod('bnc', s)); }} />)}
+    {Object.entries(M.jacks).map(([s, [x, z]]) => <group key={s} position={[x, TOP, z]}><mesh material={jackM} position-y={0.12} castShadow><boxGeometry args={[0.95, 0.24, 0.95]} /></mesh><mesh material={jackM} position-y={0.6} castShadow><cylinderGeometry args={[0.32, 0.36, 0.8, 24]} /></mesh><mesh material={jackM} position-y={0.8} rotation-z={Math.PI / 2}><cylinderGeometry args={[0.06, 0.06, 0.86, 10]} /></mesh></group>)}
+    {[[-3.2, 3.1], [2.5, 3.1]].map(([x, z]) => <Box key={x} args={[1.4, 0.8, 0.9]} position={[x, TOP + 0.4, z]} color="#e8791e" />)}
+  </group>;
 }
-export function ModuleBoard({ m, slot }) {
+export function ModuleBoard({ m, slot }) { return FACE[m] ? <Instrument m={m} slot={slot} /> : <Board m={m} slot={slot} />; }
+function Board({ m, slot }) {
   const M = MODS[m];
   const tex = useMemo(() => modTexture(m), [m]);
   useStore(s => s.wv);
   const pending = useStore(s => s.pending);
   const wantPin = pending && pending.type === 'pic';
   const wantConn = pending && pending.type === 'pconn';
-  const Visual = { seg7: Seg7Visual, lcd: LcdVisual, keypad: KeypadVisual, buttons: ButtonsVisual, switches: SwitchesVisual, pots: PotsVisual, gbf: GbfVisual, bnc: ScopeVisual, buzzer: BuzzerVisual, dac: DacVisual }[m];
+  const Visual = { seg7: Seg7Visual, lcd: LcdVisual, keypad: KeypadVisual, buttons: ButtonsVisual, switches: SwitchesVisual, pots: PotsVisual, buzzer: BuzzerVisual, i2c: I2CModule }[m];
   return (
     <group position={[slot.x, 0, slot.z]} rotation-y={slot.r}>
       <Pcb w={M.w} d={M.d} texture={tex} />
+      {m === 'keypad' ? <><Headers two="z" at={['c1', 'c2', 'c3', 'c4'].map(s => M.pins[s])} /><Headers two="x" at={['r1', 'r2', 'r3', 'r4'].map(s => M.pins[s])} /></> : <Headers two={M.two} at={Object.values(M.pins)} />}
       {Object.entries(M.pins).map(([s, [x, z]]) => (
         <HeaderPin key={s} x={x} z={z} id={`mod:${m}:${s}`} glow={wantPin}
           hint={() => { const p = engine.bench.wiring[m][s]; return `${SIG_LABEL(s)} (${M.title.replace('Module ', '')}) — ${p === null ? 'non branché : clique puis choisis une broche du PIC' : 'relié à ' + pinName(p) + ' · clic pour débrancher'}`; }}
           onPick={() => pick(targets.mod(m, s))} />
       ))}
       {Object.entries(M.ribbons).map(([g, r]) => (
-        <RibbonConn key={g} x={r.x} z={r.z} n={8} id={`mconn:${m}:${g}`} glow={wantConn}
+        <RibbonConn key={g} x={r.x} z={r.z} r={r.r} n={8} id={`mconn:${m}:${g}`} glow={wantConn}
           hint={() => { const p = useStore.getState().ribbons[m + '.' + g]; return `Nappe ${r.label} — ${p === undefined ? 'clique puis choisis un connecteur blanc du PIC' : 'branchée sur PORT' + PORTS[p] + ' · clic pour débrancher'}`; }}
           onPick={() => pick(targets.mconn(m, g))} />
       ))}

@@ -53,7 +53,7 @@ export const MEMO = `<div class="mgrid">
 }</pre>
 <ul><li>INT0 = RB0, INT1 = RB1 (INTCON3), INT2 = RB2. Front montant par défaut (INTEDGx = 1).</li>
 <li>Variables modifiées dans l'interruption : <code>volatile</code>.</li>
-<li>Timer1, Timer2, ADC, SPI : drapeaux dans PIR1/PIE1 + <b>PEIE = 1</b>.</li></ul></div>
+<li>Timer1, Timer2, ADC, I2C : drapeaux dans PIR1/PIE1 + <b>PEIE = 1</b>.</li></ul></div>
 
 <div class="mc"><h4>Convertisseur ADC (10 bits)</h4>
 <table><tr><th></th><th>7</th><th>6</th><th>5-3</th><th>2</th><th>0</th></tr>
@@ -77,16 +77,43 @@ export const MEMO = `<div class="mgrid">
 <div class="mc"><h4>PWM (CCP1 sur RC2) · TP5</h4>
 <ul><li><code>T2CON = 0b00000111;</code> TMR2ON, prédiviseur 1:16 · <code>CCP1CON = 0b00001100;</code> mode PWM · RC2 en sortie.</li>
 <li>Période : <b>T = (PR2 + 1) × 4 × Tosc × prédiv.</b> = (PR2 + 1) × 16 µs → <b>PR2 = 1 000 000 / (16 × f) − 1</b>.</li>
-<li>Niveau haut sur 10 bits CCPR1L:DC1B = 2 × (PR2 + 1) pour un carré 50 %.</li></ul></div>
+<li>Niveau haut sur 10 bits CCPR1L:DC1B = 2 × (PR2 + 1) pour un carré 50 %.</li>
+<li>Cas général : <b>Th = valeur × Tosc × prédiv.</b>, puis <code>CCPR1L = valeur &gt;&gt; 2;</code> <code>CCP1CONbits.DC1B = valeur &amp; 3;</code></li></ul></div>
 
-<div class="mc"><h4>Bus SPI + MCP4921 · TP6</h4>
-<ul><li>SCK = RC3, SDO = RC5 (SDI = RC4 en entrée). <code>SSPCON1 = 0x20;</code> SPI maître Fosc/4, <code>SSPSTATbits.CKE = 1;</code></li>
-<li>Envoi d'un octet : <code>SSPBUF = x;</code> puis attendre <code>PIR1bits.SSPIF == 1</code>.</li>
-<li>MCP4921 : CS = 0, octet <b>0111 + 4 bits forts</b>, puis 8 bits faibles, CS = 1, impulsion sur LDAC. Vout = 5 V × valeur / 4096.</li></ul></div>
+<div class="mc"><h4>Bus I2C · TP6</h4>
+<ul><li>SCL = RC3, SDA = RC4, <b>en entrée</b>. <code>SSPCON1 = 0x28;</code> (I2C maître) · <code>SSPADD = Fosc / (4 × fSCL) − 1</code> = 9 pour 100 kHz à 4 MHz.</li>
+<li><b>SSPCON2</b> : SEN start · RSEN start répété · PEN stop · RCEN recevoir · ACKDT + ACKEN répondre · ACKSTAT = 0 si le composant a répondu.</li>
+<li>Entre deux actions, attendre : <code>while ((SSPCON2 &amp; 0x1F) || SSPSTATbits.R_W);</code></li>
+<li><b>Écrire</b> : START · adresse+0 · octets · STOP. <b>Lire</b> : START · adresse+0 · registre · START répété · adresse+1 · octets (ACK, puis NACK au dernier) · STOP.</li></ul>
+<table><tr><th>Puce</th><th>Adresse</th><th>Écrire</th><th>Lire</th></tr>
+<tr><td>DS1631 température</td><td>1001 011</td><td>0x96</td><td>0x97</td></tr>
+<tr><td>DS1307 horloge</td><td>1101 000</td><td>0xD0</td><td>0xD1</td></tr>
+<tr><td>24LC256 EPROM.1</td><td>1010 011</td><td>0xA6</td><td>0xA7</td></tr>
+<tr><td>24LC256 EPROM.2</td><td>1010 100</td><td>0xA8</td><td>0xA9</td></tr>
+<tr><td>MCP23008 E/S.1</td><td>0100 000</td><td>0x40</td><td>0x41</td></tr>
+<tr><td>PCF8574A E/S.2</td><td>0111 000</td><td>0x70</td><td>0x71</td></tr></table>
+<p>Les 3 derniers bits viennent des <b>micro-switchs rouges</b> (1 = A2, 2 = A1, 3 = A0, ON = 1). Ils changent d'une carte à l'autre : <b>relève ceux de ta carte</b>, ou essaie toutes les adresses de 2 en 2 et note celles qui répondent (ACKSTAT = 0). Le DS1307 ne répond pas si sa <b>pile</b> est enlevée.</p></div>
+
+<div class="mc"><h4>Brancher l'oscillo : sonde ou câble BNC</h4>
+<table><tr><th>Branchement</th><th>Atténuation à régler</th></tr>
+<tr><td>Fil → Module BNC → câble BNC</td><td><b>1:1</b></td></tr>
+<tr><td>Sonde, curseur sur ×1</td><td><b>1:1</b></td></tr>
+<tr><td>Sonde, curseur sur ×10</td><td><b>10:1</b></td></tr></table>
+<ul><li>Réglage : touche <b>Ch 1</b> → Sonde → Atténuation. À faire pour chaque voie.</li>
+<li>Si 5 V s'affiche vers 50 V, ou si le haut du signal est un trait rouge, c'est ce réglage. <b>T, Th et f restent justes.</b></li>
+<li>La pince noire de la sonde va sur <b>GND</b>.</li>
+<li>Pas de sonde logique au TP : seulement les 4 prises BNC, Ch 1 à Ch 4.</li></ul></div>
+
+<div class="mc"><h4>Lire une trame I2C à l'oscillo</h4>
+<ul><li>C1 = SDA, C2 = SCL. Déclenchement <b>Norm</b>, front descendant de SDA, touche <b>Single</b>, 20 µs/.</li>
+<li><b>START</b> : SDA descend pendant que SCL = 1. <b>STOP</b> : SDA monte pendant que SCL = 1.</li>
+<li>Lis SDA <b>à chaque niveau haut de SCL</b> : 7 bits d'adresse (poids fort d'abord), R/W (0 = écrire), puis ACK (0 = répondu).</li>
+<li>9 coups d'horloge par octet : à 100 kHz, 90 µs par octet au minimum.</li></ul></div>
 
 <div class="mc"><h4>Ce que le simulateur ne fait pas</h4>
-<ul><li>Pas de <code>struct</code>, pas de <code>&amp;variable</code>, pas de <code>goto</code>.</li>
-<li>Durées des boucles de tempo approximatives (à vérifier à l'oscillo sur la vraie carte) ; timers, PWM et SPI sont exacts.</li>
+<ul><li>Pas de <code>struct</code>, pas de <code>goto</code>.</li>
+<li>Durées des boucles de tempo approximatives (à vérifier à l'oscillo sur la vraie carte) ; timers, PWM et horloge SCL suivent les formules de la notice.</li>
+<li>I2C maître avec le MSSP seulement : pas d'I2C fait à la main broche par broche. Le LCD Grove et l'écran OLED de la carte ne sont pas simulés.</li>
 <li>UART, EEPROM et chien de garde non simulés.</li></ul></div>
 
 </div>`;

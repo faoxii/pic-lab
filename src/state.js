@@ -3,8 +3,14 @@ import { create } from 'zustand';
 import CC from './engine/compiler.js';
 import PICM from './engine/machine.js';
 import { LESSONS, DEFAULT_WIRING } from './engine/lessons.js';
-import { MODS } from './layout.js';
+import { MODS, LINK } from './layout.js';
 import { defaultScope } from './scope.js';
+import { drawTask, trameCode, verify } from './engine/ctp.js';
+import { EXO, grade } from './engine/exos.js';
+import { examSlice } from './exam.js';
+import { locate } from './engine/project.js';
+import { mplabSlice, isLessonMain } from './mplab.js';
+import { DEV } from './engine/i2c.js';
 
 const { Bench, Sim, SFR, pinIdx, pinName, MODULES } = PICM;
 export { LESSONS, PICM, SFR, pinName, pinIdx };
@@ -15,7 +21,7 @@ const ls = {
 };
 
 // ---------- moteur (hors React) ----------
-export const engine = { bench: new Bench(), sim: null, compiled: null, okSince: null };
+export const engine = { bench: new Bench(), sim: null, compiled: null, asm: null, lastErr: null, okSince: null };
 const bench = engine.bench;
 for (const m in bench.wiring) for (const s in bench.wiring[m]) bench.wiring[m][s] = null;
 
@@ -39,39 +45,65 @@ export function itemDone(it, wiring, ribbons) {
 }
 
 let logId = 0;
+const blankBench = () => { const b = new Bench(); for (const m in b.wiring) for (const s in b.wiring[m]) b.wiring[m][s] = null; b.active = new Set(); b.rebuild(); return b; };
 export const useStore = create((set, get) => ({
+  ...mplabSlice(set, get, { ls, engine, LESSONS, blankBench }), ...examSlice(set, get, { ls, bench, LESSONS }),
   lessonId: ls.get('lesson', LESSONS[0].id),
   done: ls.get('done', {}),
   code: '',
   state: 'idle', simTime: 0, effSpeed: 1,
-  speed: ls.get('speed', 1), fosc: ls.get('fosc4', 4e6), scope: defaultScope(), help: false,
+  speed: ls.get('speed', 1), fosc: ls.get('fosc4', 4e6), scope: defaultScope(), sv: 0, help: false,
+  gbf: bench.gbf, gui: { menu: 'wave', param: 'freq', digit: 0, entry: '', power: true, dial: 0 }, inst: 'bnc', zoom: null,
+  ctp: { ...ls.get('ctp', {}), ...Object.fromEntries((ls.get('exam', null)?.parts || []).map(p => [p.kind, p.task])) }, ctpRes: null, ctpAns: {},
   logs: [], errLine: 0, curLine: 0, warnLines: [],
   active: [], wiring: {}, ribbons: {}, wv: 0,
   pending: null, hover: null, selected: null, labels: true, sound: ls.get('sound', true), modal: null, addOpen: false,
-  tab: 'apercu', codeExpanded: false, toast: null,
+  tab: 'apercu', toast: null,
   cam: 0, // compteur pour actions caméra
   camCmd: null,
 
+  say(m) { set({ toast: m }); clearTimeout(get()._t); set({ _t: setTimeout(() => set({ toast: null }), 3500) }); },
+  bumpScope() { set({ sv: get().sv + 1 }); },
+  setGbf(p) { Object.assign(bench.gbf, p); set({ gbf: { ...bench.gbf } }); engine.sim?.pic.inputsChanged(); },
+  setGui(p) { set({ gui: { ...get().gui, ...p } }); },
+  // ----- entraînement CTP -----
+  ctpDraw(kind) { const t = drawTask(kind), ctp = { ...get().ctp, [kind]: t }; ls.set('ctp', ctp); if (engine.sim) get().halt(); if (t.dip !== undefined) get().setDip('temp', t.dip); get().scope.lock = kind === 'trame'; set({ ctp, ctpRes: null, ctpAns: {} }); },
+  ctpFrame() { const t = get().ctp.trame; if (t) { get().scope.lock = !get().ctpRes; return get().compileRun(trameCode(t)); } },
+  ctpCheck(kind) {
+    const L = LESSONS.find(l => l.ctp === kind), a = { addr: '', rw: '', ack: '', data: '', fscl: '', dur: '', ...get().ctpAns }, res = EXO[kind] ? grade(get().ctp[kind], { code: get().source().src, wiring: bench.wiring, modules: L.modules, fosc: get().fosc }) : verify(get().ctp[kind], { pic: engine.sim?.pic, bench, ans: a });
+    if (kind === 'trame' && res.length > 1) get().scope.lock = false; set({ ctpRes: res });
+    if (res.length > 1 && res.every(x => x.ok)) { const done = { ...get().done, [L.id]: true }; ls.set('done', done); set({ done }); get().say('Exercice réussi ✓'); }
+  },
+  // liaison d'une voie : sonde ou Module BNC
+  setLink(i, v) { LINK[i] = v; if (get().pending) set({ pending: null }); get().bumpScope(); set({ wv: get().wv + 1 }); },
+  setSwitch(i) { const S = get().scope; S.sw[i] = S.sw[i] === 1 ? 10 : 1; get().bumpScope(); set({ wv: get().wv + 1 }); },
+  // atténuation réglée sur l'oscilloscope ; le niveau de déclenchement suit pour rester au même endroit du signal
+  setAtt(i, a) { const S = get().scope, c = S.ch[i]; if (S.trig.src === i) S.trig.level = +(S.trig.level * a / c.att).toPrecision(4); c.att = a; get().bumpScope(); },
+  setBattery(v) { bench.i2c.battery = v; set({ wv: get().wv + 1 }); },
+  setDip(k, v) { bench.i2c.dip[k] = v; set({ wv: get().wv + 1 }); },
+
   log(k, m, l) {
-    const logs = get().logs.slice(-250);
-    logs.push({ k, m, l, id: ++logId });
-    const warnLines = (k === 'warn' && l && !get().warnLines.includes(l)) ? [...get().warnLines, l] : get().warnLines;
+    if (get().exam && (k === 'warn' || k === 'xc8')) return; // épreuve : pas d'aide en français
+    const logs = get().logs.slice(-250), at = l ? locate(engine.asm, l) : null, w = at && `${at.f}:${at.n}`;
+    logs.push({ k, m, l: at?.n, f: at && engine.asm ? at.f : null, id: ++logId });
+    const warnLines = (k === 'warn' && w && !get().warnLines.includes(w)) ? [...get().warnLines, w] : get().warnLines;
     set({ logs, warnLines });
   },
   clearLogs() { set({ logs: [], warnLines: [], errLine: 0 }); },
   setCode(code) {
     const id = get().lessonId, L = LESSONS.find(l => l.id === id);
-    set({ code });
+    set({ code }); get().markDirty();
+    if (!isLessonMain(get().cur)) return get().writeCur(code);
     // on ne garde que le code modifié, lié à la version d'origine de la leçon
-    if (!L || code === L.code) ls.set('code2.' + id, null);
-    else ls.set('code2.' + id, { code, orig: L.code });
+    if (!L || code === L.code) ls.set('code2.' + get().slot(id), null);
+    else ls.set('code2.' + get().slot(id), { code, orig: L.code });
   },
-  savedCode(L) { const sv = ls.get('code2.' + L.id, null); return sv && sv.orig === L.code && typeof sv.code === 'string' ? sv.code : L.code; },
+  savedCode(L) { const sv = ls.get('code2.' + get().slot(L.id), null); return sv && sv.orig === L.code && typeof sv.code === 'string' ? sv.code : L.code; },
   syncWiring() {
     bench.rebuild();
     const wiring = JSON.parse(JSON.stringify(bench.wiring));
     set({ wiring, wv: get().wv + 1 });
-    ls.set('bench.' + get().lessonId, { wiring: bench.wiring, ribbons: get().ribbons, active: [...bench.active], scopeSrc: bench.scopeSrc });
+    ls.set('bench.' + get().slot(get().lessonId), { wiring: bench.wiring, ribbons: get().ribbons, active: [...bench.active], scopeSrc: bench.scopeSrc });
     if (engine.sim) { engine.sim.pic.pinsChanged(); engine.sim.pic.inputsChanged(); }
   },
   // ----- câblage -----
@@ -84,7 +116,7 @@ export const useStore = create((set, get) => ({
   },
   disconnect(mod, sig) { bench.wiring[mod][sig] = null; get().syncWiring(); },
   // fil direct GBF → entrée de l'oscilloscope (sans passer par le PIC)
-  connectDirect(ch) { bench.wiring.bnc[ch] = null; bench.scopeSrc[ch] = 'gbf'; get().syncWiring(); },
+  connectDirect(ch) { LINK[+ch[2] - 1] = 'bnc'; bench.wiring.bnc[ch] = null; bench.scopeSrc[ch] = 'gbf'; get().syncWiring(); },
   disconnectDirect(ch) { if (bench.scopeSrc[ch] === 'gbf') bench.scopeSrc[ch] = 'pin'; get().syncWiring(); },
   connectRibbon(mod, group, port) {
     const r = MODS[mod].ribbons[group];
@@ -112,68 +144,91 @@ export const useStore = create((set, get) => ({
   loadLesson(id, keepCode) {
     get().stop(true);
     const L = LESSONS.find(l => l.id === id) || LESSONS[0];
-    const saved = ls.get('bench.' + L.id, null);
+    const saved = ls.get('bench.' + get().slot(L.id), null);
     for (const m in bench.wiring) for (const s in bench.wiring[m]) bench.wiring[m][s] = null;
-    let ribbons = {}, active = L.modules;
-    if (saved) { try { for (const m in saved.wiring) for (const s in saved.wiring[m]) if (bench.wiring[m]) bench.wiring[m][s] = saved.wiring[m][s]; ribbons = saved.ribbons || {}; active = saved.active || L.modules; } catch (e) { } }
+    engine.sim = null; let ribbons = {}, active = L.modules;
+    if (saved) { try { for (const m in saved.wiring) for (const s in saved.wiring[m]) if (bench.wiring[m] && s in bench.wiring[m]) bench.wiring[m][s] = saved.wiring[m][s]; ribbons = saved.ribbons || {}; active = (saved.active || L.modules).filter(m => MODS[m]); } catch (e) { } }
     bench.active = new Set(active);
-    bench.scopeSrc = { ch1: 'pin', ch2: 'pin', ...(L.scope || {}), ...((saved && saved.scopeSrc) || {}) };
+    bench.scopeSrc = { ch1: 'pin', ch2: 'pin', ch3: 'pin', ch4: 'pin', ...((saved && saved.scopeSrc) || {}) };
+    for (const c in bench.scopeSrc) if (!['pin', 'gbf'].includes(bench.scopeSrc[c])) bench.scopeSrc[c] = 'pin'; // anciennes sauvegardes (CNA)
+    // au TP I2C on avait des sondes, aux autres TP le Module BNC
+    [0, 1, 2, 3].forEach(i => { LINK[i] = bench.scopeSrc['ch' + (i + 1)] === 'gbf' ? 'bnc' : L.free ? i < 2 ? 'probe' : 'bnc' : L.modules.includes('i2c') ? 'probe' : 'bnc'; get().scope.sw[i] = 10; get().scope.ch[i].att = LINK[i] === 'bnc' ? 1 : 10; });
+    const sc = get().scope; sc.lock = L.ctp === 'trame'; sc.acq = null; sc.run = true; sc.single = false;
+    if (LESSONS.find(l => l.id === get().lessonId)?.ctp === 'i2cx') bench.i2c.dip.temp = DEV.temp.dip; // l'exercice avait changé l'adresse
+    if (L.ctp && !get().ctp[L.ctp]) get().ctpDraw(L.ctp);
+    if (L.ctp === 'i2cx') bench.i2c.dip.temp = get().ctp.i2cx.dip;
     const code = keepCode ? get().code : get().savedCode(L);
-    set({ lessonId: L.id, code, active, ribbons, pending: null, selected: null, errLine: 0, curLine: 0, warnLines: [], logs: [] });
-    ls.set('lesson', L.id);
+    set({ cur: { p: 'L', f: 'main.c' }, lessonId: L.id, code, active, ribbons, pending: null, selected: null, errLine: 0, curLine: 0, warnLines: [], logs: [], ctpRes: null, ctpAns: get().exam?.work[get().exam.i]?.ans || {} });
+    ls.set('lesson', L.id); engine.asm = null; get().lessonOpened();
     get().syncWiring();
     if (saved && Object.values(bench.wiring).some(w => Object.values(w).some(v => v !== null))) get().log('info', 'Câblage retrouvé : c\'est celui que tu avais laissé sur cette leçon (sauvegardé dans ton navigateur). Onglet Câblage → « Tout débrancher » pour repartir de zéro.');
     get().log('info', L.free ? 'Banc libre : choisis tes modules, câble comme tu veux et lance ▶.' : `« ${L.title} » : branche les câbles (onglet Câblage) puis lance le programme ▶.`);
   },
   resetCode() { const L = LESSONS.find(l => l.id === get().lessonId); get().setCode(L.code); },
-  loadSolution() { const L = LESSONS.find(l => l.id === get().lessonId); if (L.solution) { get().setCode(L.solution); get().log('info', 'Exemple de solution chargé. Le bouton ↺ remet le squelette.'); } set({ modal: null }); },
+  loadSolution() { const L = LESSONS.find(l => l.id === get().lessonId); if (L.solution) { get().setCode(L.solution); get().log('info', 'Exemple de solution chargé. Le menu PIC Lab de MPLAB X permet de remettre le squelette.'); } set({ modal: null }); },
   // ----- simulation -----
-  compileRun() {
-    const st = get(); st.stop(true);
+  // compile sans lancer ; renvoie le programme, ou false après avoir montré l'erreur
+  compileOnly({ hidden = null, debug = false } = {}) {
     set({ logs: [], warnLines: [], errLine: 0, curLine: 0 });
-    let c;
-    try { c = CC.compile(st.code, SFR); }
+    engine.asm = hidden ? null : get().source(); let c;
+    try { c = CC.compile(hidden || engine.asm.src, SFR, { debug }); }
     catch (e) {
-      if (e instanceof CC.CErr) { set({ errLine: e.line || 0, state: 'error' }); get().log('error', 'Erreur de compilation : ' + e.message, e.line); if (e.xc8) get().log('xc8', `Sur MPLAB X, XC8 afficherait à peu près : main.c:${e.line}: ${e.xc8}`, e.line); }
-      else { console.error(e); get().log('error', 'Erreur interne du compilateur : ' + e.message); set({ state: 'error' }); }
+      const at = locate(engine.asm, e.line || 1); engine.lastErr = { f: at.f, n: at.n, msg: e.message, xc8: e.xc8, all: (e.all || [e]).slice(0, 20).map(x => { const p = locate(engine.asm, x.line || 1); return { f: p.f, n: p.n, msg: x.message, xc8: x.xc8 }; }) }; set({ state: 'error' });
+      if (e instanceof CC.CErr) { get().showLine('errLine', e.line || 0); (e.all || [e]).slice(0, 20).forEach(x => get().log('error', get().exam ? 'error: ' + (x.xc8 || x.message) : 'Erreur de compilation : ' + x.message, x.line)); if (e.xc8) get().log('xc8', `Sur MPLAB X, XC8 afficherait à peu près : ${at.f}:${at.n}: ${e.xc8}`, e.line); }
+      else { console.error(e); get().log('error', 'Erreur interne du compilateur : ' + e.message); }
       return false;
     }
-    engine.compiled = c;
-    c.warnings.forEach(w => get().log('warn', w.msg, w.line || null));
+    engine.compiled = c; if (get().state === 'error') set({ state: 'idle' });
+    if (!hidden) c.warnings.forEach(w => get().log('warn', w.msg, w.line || null));
+    return c;
+  },
+  compileRun(hidden) {
+    hidden = typeof hidden === 'string' ? hidden : null;
+    if (!hidden && LESSONS.find(l => l.id === get().lessonId)?.ctp === 'trame') return get().ctpFrame();
+    const st = get(); st.stop(true);
+    const c = get().compileOnly({ hidden });
+    return c ? get().start(c, { hidden }) : false;
+  },
+  // charge le programme dans le PIC et le lance
+  start(c, { hidden = null, debug = false, bench: B = null } = {}) {
+    const st = get(), bn = B || bench;
     const fosc = c.xtal || st.fosc;
     const osc = (c.pragmas || []).join(' ');
     if (!c.xtal && /OSC\s*=\s*HS/i.test(osc) && fosc <= 4e6) get().log('info', `#pragma OSC = HS mais quartz réglé à ${fosc / 1e6} MHz (HS sert au-dessus de 4 MHz, XT jusqu'à 4 MHz).`);
-    const sim = new Sim(bench, (k, m, l) => get().log(k, m, l));
+    const sim = new Sim(bn, (k, m, l) => get().log(k, m, l));
     try { sim.load(c, fosc); } catch (e) { console.error(e); get().log('error', 'Erreur interne : ' + e.message); return false; }
     bench.opts.lcdStrict = false;
-    sim.start(); engine.sim = sim; engine.okSince = 0;
+    sim.start(); if (debug) sim.debug(get().bpLines()); engine.sim = sim; engine.okSince = 0;
     const L = LESSONS.find(l => l.id === st.lessonId);
     const missing = L.free ? [] : lessonWiring(L).filter(it => !itemDone(it, bench.wiring, get().ribbons));
-    get().log('ok', `Compilation réussie — PIC à ${fosc / 1e6} MHz.${missing.length ? ` ⚠ ${missing.length} branchement(s) du TP manquant(s) : voir l'onglet Câblage.` : ''}`);
-    set({ state: 'run', simTime: 0 });
+    get().log('ok', `${hidden ? 'Trame mystère lancée' : 'Compilation réussie'} — PIC à ${fosc / 1e6} MHz.${missing.length && !get().exam ? ` ⚠ ${missing.length} branchement(s) du TP manquant(s) : voir l'onglet Câblage.` : ''}`);
+    set({ state: 'run', simTime: 0, curLine: 0, errLine: 0, dbg: debug, held: false });
     return true;
   },
-  stop(silent) { if (engine.sim && !silent && get().state !== 'idle') get().log('info', 'Simulation arrêtée.'); set({ state: 'idle', curLine: 0 }); },
+  stop(silent) { if (engine.sim && !silent && get().state !== 'idle') get().log('info', 'Simulation arrêtée.'); set({ state: 'idle', curLine: 0, dbg: false, held: false }); },
   halt() { get().stop(); engine.sim = null; set({ wv: get().wv + 1 }); },
   togglePause() {
     const s = get().state; if (!engine.sim) return;
-    if (s === 'run') { const L = engine.sim.pic.S.L; set({ state: 'pause', curLine: L }); get().log('info', `Pause — ligne ${L} en cours.`, L); }
+    if (get().dbg) return s === 'run' ? get().dbgPause() : get().dbgContinue(); if (get().held) return get().hold();
+    if (s === 'run') { const L = engine.sim.pic.S.L; set({ state: 'pause' }); get().showLine('curLine', L); get().log('info', `Pause — ligne ${locate(engine.asm, L).n} en cours.`, L); }
     else if (s === 'pause') set({ state: 'run', curLine: 0 });
   },
-  step() { const sim = engine.sim; if (!sim || get().state !== 'pause') return; sim.runCycles(sim.pic.fcy / 1000); set({ curLine: sim.pic.S.L, simTime: sim.pic.S.C / sim.pic.fcy }); },
+  step() { const sim = engine.sim; if (!sim || get().state !== 'pause') return; sim.runCycles(sim.pic.fcy / 1000); get().showLine('curLine', sim.pic.S.L); set({ simTime: sim.pic.S.C / sim.pic.fcy }); },
   afterFrame() {
     const sim = engine.sim; if (!sim) return;
     const t = sim.pic.S.C / sim.pic.fcy;
     if (sim.state === 'error' || sim.state === 'done') {
-      set({ state: sim.state, curLine: sim.pic.S.L, errLine: sim.state === 'error' ? sim.pic.S.L : 0, simTime: t });
+      set({ state: sim.state, simTime: t }); get().showLine('curLine', sim.pic.S.L); get().showLine('errLine', sim.state === 'error' ? sim.pic.S.L : 0);
       return;
     }
+    if (sim.pic.brk) return get().halted();
     // validation de la leçon : 2 s sans erreur avec le câblage du TP
     const st = get();
     if (!st.done[st.lessonId] && t > 2) {
       const L = LESSONS.find(l => l.id === st.lessonId);
-      if (st.code === L.code) return;   // le squelette seul ne valide pas la leçon
+      if (sim.bench !== bench || engine.asm?.src === L.code) return;   // le squelette seul ne valide pas la leçon
       const items = lessonWiring(L);
+      if (L.ctp || (L.check && !L.check({ pic: sim.pic, bench, sim }).every(x => x[1]))) return; // vérifié sur ce que le montage fait vraiment
       if (L.id !== 'libre' && items.every(it => itemDone(it, bench.wiring, st.ribbons))) {
         const done = { ...st.done, [L.id]: true }; ls.set('done', done);
         set({ done, toast: `Leçon « ${L.title} » validée ✓` });

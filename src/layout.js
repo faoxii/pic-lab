@@ -33,16 +33,16 @@ export const MODS = {
     desc: '4 afficheurs 7 segments à anode commune. Chaque afficheur est alimenté par un transistor PNP (2N2905) piloté par Dis0…Dis3 : actif à 0. Les segments a…dp sont reliés aux cathodes via 270 Ω : actifs à 0.',
   },
   lcd: {
-    title: 'Module LCD 16×2', w: 13.5, d: 8.6,
-    pins: { ...row(['d7', 'd6', 'd5', 'd4', 'd3', 'd2', 'd1', 'd0'], -5.9, -2.5), ...row(['e', 'rw', 'rs'], 2.4, -3.6, 0.95) },
-    ribbons: { data: { sigs: ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'], x: -3.8, z: -3.7, label: 'données D0→D7' } },
+    title: 'Module LCD 16×2', w: 13.5, d: 12, two: 'z',
+    pins: { ...row(['rs', 'rw', 'e'], -5.0, 3.8), ...row(['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'], -1.9, 3.2) },
+    ribbons: { data: { sigs: ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'], x: -6.1, z: -2.6, r: Math.PI / 2, label: 'données D0→D7' } },
     desc: 'Afficheur HD44780 16 caractères × 2 lignes. RS : 0 = commande, 1 = caractère. RW : 0 = écriture. E : la donnée est lue sur le front descendant. Mode 8 bits (D0…D7) ou 4 bits (D4…D7 seulement).',
   },
   keypad: {
-    title: 'Module clavier 16 touches', w: 9.5, d: 10.5,
-    pins: row(['c1', 'c2', 'c3', 'c4', 'r1', 'r2', 'r3', 'r4'], -2.1, -3.55),
-    ribbons: { all: { sigs: ['c1', 'c2', 'c3', 'c4', 'r1', 'r2', 'r3', 'r4'], x: 0, z: -4.55, label: 'C1-C4 · L1-L4' } },
-    desc: 'Clavier matriciel 4×4. Colonnes C1…C4 et lignes L1…L4 ont des résistances de 10 kΩ vers la masse : on met une ligne à 1 et on lit les colonnes (une touche appuyée relie sa ligne et sa colonne).',
+    title: 'Module clavier 16 touches', w: 10.8, d: 14.6,
+    pins: { ...row(['c1', 'c2', 'c3', 'c4'], -0.1, 4.3), ...Object.fromEntries(['r1', 'r2', 'r3', 'r4'].map((s, i) => [s, [-3.9, -3 + i * P]])) },
+    ribbons: { all: { sigs: ['c1', 'c2', 'c3', 'c4', 'r1', 'r2', 'r3', 'r4'], x: 1.75, z: 5.95, label: 'COL1-4 · ROW1-4' } },
+    desc: 'Clavier matriciel 4×4. Colonnes C1…C4 (en bas) et lignes ROW1…ROW4 (à gauche) ont des résistances de 10 kΩ vers la masse : on met une ligne à 1 et on lit les colonnes (une touche appuyée relie sa ligne et sa colonne).',
   },
   buttons: {
     title: 'Module boutons poussoirs', w: 9.5, d: 6,
@@ -60,23 +60,33 @@ export const MODS = {
     desc: 'Quatre potentiomètres 1 kΩ entre 0 et 5 V. À relier à une entrée analogique (AN0…AN7 : RA0, RA1, RA2, RA3, RA5, RE0, RE1, RE2).',
   },
 };
+// Instruments : façades à l'échelle (mm), KF = unités 3D par mm
+export const KF = 0.056;
+const face = (fw, fh, d) => ({ fw, fh, w: fw * KF, h: fh * KF, d });
+export const FACE = { bnc: face(390, 217, 6), gbf: face(261, 104, 7) };
 MODS.gbf = {
-  title: 'GBF', w: 9, d: 7, pins: { out: [3.2, 2.6] }, ribbons: {},
-  desc: 'Générateur basse fréquence : signal carré TTL 0/5 V (ou sinus / triangle 0-5 V). Règle la fréquence dans l\'onglet INSTRUMENTS. Les masses du GBF et de la carte sont reliées.',
+  title: 'GBF 33220A', w: FACE.gbf.w, d: 3, pins: { out: [243, 85] }, ribbons: {},
+  desc: 'Générateur Agilent 33220A. Pour le PIC : carré, 5 Vpp, offset 2,5 V (signal de 0 à 5 V). Clique sur la façade pour l\'ouvrir en grand. Les masses du GBF et de la carte sont reliées.',
+};
+// Liaison de chaque voie : 'probe' = sonde posée sur la broche (TP I2C), 'bnc' = fil + Module BNC + câble BNC (TP buzzer)
+export const LINK = ['probe', 'probe', 'probe', 'probe'];
+MODS.bncm = {
+  title: 'Module BNC', w: 9.5, d: 7.5, pins: { ch1: [-3.6, 1.1], ch2: [-1.2, 1.1], ch3: [1.2, 1.1], ch4: [3.6, 1.1] }, jacks: { ch1: [-3.4, -2.3], ch2: [-1.1, -2.3], ch3: [1.2, -2.3], ch4: [3.5, -2.3] }, ribbons: {},
+  desc: 'Il sert de pont entre le PIC et l\'oscilloscope : un fil va de la broche du PIC à CHANNEL n, puis un câble BNC va de la prise n à Ch n. Un câble BNC transmet le signal tel quel (×1) : règle l\'atténuation de la voie sur 1:1, sinon les tensions affichées sont 10 fois trop grandes. Les temps, eux, restent justes.',
 };
 MODS.bnc = {
-  title: 'Module BNC + oscilloscope', w: 12, d: 9.5, pins: { ch1: [-1.6, 3.7], ch2: [1.6, 3.7] }, ribbons: {},
-  desc: 'Le module BNC envoie deux broches vers l\'oscilloscope (CH1 jaune, CH2 cyan). Il ne perturbe pas le montage : tu peux le brancher sur une broche déjà utilisée. Écran agrandi et mesures dans l\'onglet INSTRUMENTS.',
+  title: 'Oscilloscope RTB2004', w: FACE.bnc.w, d: 3, pins: Object.fromEntries([0, 1, 2, 3].map(i => ['ch' + (i + 1), [263.5 + i * 32.2, 197]])), ribbons: {},
+  desc: 'Rohde & Schwarz RTB2004, 4 voies. On y relie le montage avec une sonde, ou avec un fil, le Module BNC et un câble BNC (choix dans INSTRUMENTS). Mesurer ne perturbe pas le montage : tu peux te brancher sur une broche déjà utilisée. Clique sur la façade pour l\'ouvrir en grand.',
 };
 MODS.buzzer = {
   title: 'Module buzzer', w: 7, d: 5.5, pins: { buz: [0, -1.9] }, ribbons: {},
   desc: 'Buzzer piézo : il vibre à la fréquence du signal carré reçu. Avec la sortie PWM CCP1 (RC2) on règle la note par PR2. Active le son avec le bouton « Son ».',
 };
-MODS.dac = {
-  title: 'Module MCP4921', w: 8.5, d: 6, pins: { cs: [-2.7, -2.1], sck: [-0.9, -2.1], sdi: [0.9, -2.1], ldac: [2.7, -2.1] }, ribbons: {},
-  desc: 'Convertisseur numérique-analogique 12 bits sur bus SPI. Mot de 16 bits : bit 15 = voie (0 = A), bit 14 = buffer, bit 13 = gain (1 = ×1), bit 12 = actif, puis 12 bits de valeur. Vout = Vref × D / 4096. CS et LDAC actifs à 0.',
+MODS.i2c = {
+  title: 'Module I2C', w: 16, d: 12, pins: { scl: [-1.2, 4.7], sda: [0, 4.7], tout: [-7.1, -0.2], sqw: [-3.3, -4.9] }, ribbons: {},
+  desc: 'DS1631 (température), DS1307 (horloge), deux mémoires 24LC256, MCP23008 (E/S.1, 8 LED) et PCF8574A (E/S.2) sur le même bus. Les micro-switchs rouges fixent les adresses : clique dessus pour les changer. Température et état des puces : onglet INSTRUMENTS → MODULE I2C. Le LCD Grove et l\'écran OLED de la carte ne sont pas simulés.',
 };
-export const MOD_ORDER = ['seg7', 'lcd', 'keypad', 'buttons', 'switches', 'pots', 'buzzer', 'dac', 'gbf', 'bnc'];
+export const MOD_ORDER = ['seg7', 'lcd', 'keypad', 'buttons', 'switches', 'pots', 'buzzer', 'i2c', 'gbf', 'bnc'];
 const INSTR = ['gbf', 'bnc'];
 
 // emplacements autour de la carte PIC (toutes les cartes à l'endroit, texte lisible)
@@ -92,32 +102,41 @@ export function placements(active) {
   const sorted = MOD_ORDER.filter(m => active.includes(m) && !INSTR.includes(m));
   if (sorted.length === 1) res[sorted[0]] = { x: 0, z: 14.4, r: 0 };
   else for (const m of sorted) res[m] = SLOTS[i++];
+  if (res.i2c && res.i2c.x > 20) res.i2c = { ...res.i2c, x: 26 }; // grande carte : ne pas chevaucher le LCD
   const n = sorted.length;
-  const L = { x: -24, z: 4, r: -0.4 }, R = { x: 24, z: 4, r: 0.4 };
-  const backL = { x: -30, z: -15, r: 0 }, backR = { x: 30, z: -15, r: 0 };
-  if (active.includes('bnc')) res.bnc = n <= 2 ? L : n === 3 ? R : backL;
-  if (active.includes('gbf')) res.gbf = n <= 2 ? R : backR;
+  if (active.includes('bnc') && LINK.includes('bnc')) res.bncm = n < 3 ? { x: -16, z: -1, r: 0 } : n === 3 ? SLOTS[3] : n < 7 ? SLOTS[6] : n === 7 ? SLOTS[7] : { x: -34, z: 6, r: 0 };
+  // instruments debout derrière la carte, légèrement inclinés
+  const z = n > 4 ? -22 : -9.5, both = active.includes('bnc') && active.includes('gbf'), lean = 0.38;
+  for (const m of INSTR) if (active.includes(m)) { const F = FACE[m]; res[m] = { x: !both ? 0 : m === 'bnc' ? -8 : 11.6, y: F.h / 2 * Math.cos(lean) + 0.3, z: z - F.h / 2 * Math.sin(lean), r: 0, lean }; }
   return res;
+}
+export function facePin(sl, m, s) { // extrémité de la prise BNC
+  const F = FACE[m], [px, py] = MODS[m].pins[s], x = (px - F.fw / 2) * KF, y = (F.fh / 2 - py) * KF, d = 0.9, c = Math.cos(sl.lean), q = Math.sin(sl.lean);
+  return [sl.x + x, sl.y + y * c + d * q, sl.z - y * q + d * c];
 }
 export function toWorld(slot, [x, z]) {
   if (!slot) return [x, z];
   const c = Math.cos(slot.r), s = Math.sin(slot.r);
   return [slot.x + x * c + z * s, slot.z - x * s + z * c];
 }
-export const SIG_LABEL = s => s.startsWith('dis') ? 'Dis' + s[3] : s.startsWith('pot') ? 'POT' + s[3] : s.startsWith('bp') ? 'BP' + s[2] : /^r\d$/.test(s) ? 'L' + s[1] : s.toUpperCase();
+export const SIG_LABEL = s => s.startsWith('dis') ? 'Dis' + s[3] : s.startsWith('pot') ? 'POT' + s[3] : s.startsWith('bp') ? 'BP' + s[2] : /^r\d$/.test(s) ? 'ROW' + s[1] : /^ch\d$/.test(s) ? 'CHANNEL ' + s[2] : s.toUpperCase();
+export const modName = m => m === 'bnc' ? LINK.includes('bnc') ? 'Module BNC' : 'oscilloscope' : MODS[m].title.replace('Module ', '');
 export const WIRE_COLORS = ['#e2552e', '#2a6fdb', '#f2c230', '#21a35b', '#8e44ad', '#ef7d1a', '#1fb5a8', '#d6336c', '#555'];
 export const RIBBON_COLORS = ['#7a4a2a', '#d23a2a', '#f08a24', '#f2d230', '#2e9e4f', '#2a6fdb', '#7d4bb5', '#8a8a8a'];
 
 export function calloutSpots(active) {
   const pl = placements(active);
   const out = [{ id: 'pic', title: 'Carte PIC 18F452', pos: [0, 2.2, -7.4] }];
-  for (const m of MOD_ORDER) if (pl[m]) { const [x, z] = toWorld(pl[m], [0, MODS[m].d / 2 + 0.9]); out.push({ id: m, title: MODS[m].title.replace('Module ', ''), pos: [x, 1.6, z] }); }
+  for (const m of MOD_ORDER) if (FACE[m]) { if (pl[m]) out.push({ id: m, title: MODS[m].title, pos: [pl[m].x, FACE[m].h - 0.1, pl[m].z - FACE[m].h * 0.2] }); } else if (pl[m]) { const [x, z] = toWorld(pl[m], [0, MODS[m].d / 2 + 0.9]); out.push({ id: m, title: MODS[m].title.replace('Module ', ''), pos: [x, 1.6, z] }); }
+  if (pl.bncm) { const [x, z] = toWorld(pl.bncm, [0, MODS.bncm.d / 2 + 0.9]); out.push({ id: 'bncm', title: 'Module BNC', pos: [x, 1.6, z] }); }
   return out;
 }
 export const calloutDom = {};
 
-export function sceneExtent(active) {
-  const pl = placements(active); let mx = PIC.w / 2 + 4, mz = PIC.d / 2;
-  for (const m in pl) { const M = MODS[m], sl = pl[m]; const hw = Math.abs(Math.cos(sl.r)) * M.w / 2 + Math.abs(Math.sin(sl.r)) * M.d / 2; mx = Math.max(mx, Math.abs(sl.x) + hw); mz = Math.max(mz, Math.abs(sl.z) + M.d / 2); }
-  return { mx, mz };
+// coins de tout ce qui est posé sur la table (pour cadrer la vue d'origine)
+export function scenePoints(active) {
+  const pl = placements(active), out = [], add = (x, y, z, w, h, d) => { for (const a of [-1, 1]) for (const b of [0, h]) for (const c of [-1, 1]) out.push([x + a * w / 2, y + b, z + c * d / 2]); };
+  add(0, 0, 0, PIC.w, 2, PIC.d);
+  for (const m in pl) { const M = MODS[m], q = pl[m], F = FACE[m]; if (F) add(q.x, 0, q.z, F.w, F.h + 1.6, 3); else add(q.x, 0, q.z + 0.6, M.w, 1.4, M.d + 1.8); }
+  return out;
 }

@@ -1,3 +1,4 @@
+import { I2CBoard, idxAt, pushH } from './i2c.js';
 // ===================== Machine PIC18F452 + modules =====================
 const PICM = (() => {
 const PORTS = ['A', 'B', 'C', 'D', 'E'];
@@ -45,6 +46,7 @@ function buildSFR() {
   B('ADCON1', [['PCFG0', 0], ['PCFG1', 1], ['PCFG2', 2], ['PCFG3', 3], ['PCFG', 0, 4], ['ADCS2', 6], ['ADFM', 7]]);
   B('SSPSTAT', [['BF', 0], ['UA', 1], ['R_W/R_NOT_W/RW', 2], ['S', 3], ['P', 4], ['D_A/D_NOT_A', 5], ['CKE', 6], ['SMP', 7]]);
   B('SSPCON1', [['SSPM0', 0], ['SSPM1', 1], ['SSPM2', 2], ['SSPM3', 3], ['SSPM', 0, 4], ['CKP', 4], ['SSPEN', 5], ['SSPOV', 6], ['WCOL', 7]]);
+  B('SSPCON2', [['SEN', 0], ['RSEN', 1], ['PEN', 2], ['RCEN', 3], ['ACKEN', 4], ['ACKDT', 5], ['ACKSTAT', 6], ['GCEN', 7]]);
   B('CCP1CON', [['CCP1M0', 0], ['CCP1M1', 1], ['CCP1M2', 2], ['CCP1M3', 3], ['CCP1M', 0, 4], ['DC1B0', 4], ['DC1B1', 5], ['DC1B', 4, 2]]);
   B('CCP2CON', [['CCP2M0', 0], ['CCP2M1', 1], ['CCP2M2', 2], ['CCP2M3', 3], ['CCP2M', 0, 4], ['DC2B0', 4], ['DC2B1', 5], ['DC2B', 4, 2]]);
   delete flat.S; delete flat.P; delete flat.BF; delete flat.UA;
@@ -66,13 +68,13 @@ class PIC {
   }
   warnOnce(key, msg, line) { if (this.once.has(key)) return; this.once.add(key); this.log('warn', msg, line); }
   reset() {
-    const S = this.S; S.C = 0; S.N = 0; S.L = 0; S.depth = 0; S.frameEnd = 0;
+    const S = this.S; S.C = 0; S.N = 0; S.L = 0; S.depth = 0; S.frameEnd = 0; S.F = []; S.D = () => false; this.brk = false;
     this.lat = [0, 0, 0, 0, 0]; this.tris = [0x7F, 0xFF, 0xFF, 0xFF, 0x07];
     this.reg = {};
     for (const n in SFR.regs) this.reg[n] = 0;
     Object.assign(this.reg, { INTCON2: 0xFF, INTCON3: 0xC0, T0CON: 0xFF, PR2: 0xFF, IPR1: 0xFF, IPR2: 0xFF, RCON: 0x1C, TXSTA: 0x02 });
     this.t0 = { val: 0, acc: 0, hbuf: 0 }; this.t1 = { val: 0, acc: 0, hbuf: 0 }; this.t2 = { acc: 0, post: 0 };
-    this.adcDone = Infinity; this.sspDone = Infinity; this.sspTx = 0; this.lastC = 0; this.inH = false; this.inL = false;
+    this.adcDone = Infinity; this.sspDone = Infinity; this.sspTx = 0; this.i2 = { op: null, st: 'idle', bf: false }; this.lastC = 0; this.inH = false; this.inL = false;
     this.rbLatch = 0; this.prevIn = {};
     this.once = new Set(); this.sleeping = false;
   }
@@ -167,10 +169,16 @@ class PIC {
     r.WREG = () => m.reg.WREG;
     r.SSPCON = () => m.reg.SSPCON1; w.SSPCON = v => w.SSPCON1(v);
     r.SSPBUF = () => { sync(); m.reg.SSPSTAT &= ~1; return m.reg.SSPBUF; };
+    r.SSPSTAT = () => { sync(); return m.reg.SSPSTAT; };
+    w.SSPSTAT = v => { sync(); m.reg.SSPSTAT = (m.reg.SSPSTAT & 0x3F) | (v & 0xC0); return v & 255; };
+    r.SSPCON2 = () => { sync(); return m.reg.SSPCON2; };
+    w.SSPCON2 = v => { sync(); v &= 255; const old = m.reg.SSPCON2; m.reg.SSPCON2 = (v & 0xBF & ~0x1F) | (old & 0x5F); const go = v & 0x1F & ~old; if (go) m.i2cCmd(go); return v; };
+    w.SSPCON1 = v => { sync(); v &= 255; m.reg.SSPCON1 = v; if (!m.i2cOn()) m.i2 = { op: null, st: 'idle' }; m.bench.i2cIdle(m.S.C, m); m.S.N = m.S.C; return v; };
     w.SSPBUF = v => {
       sync(); v &= 255; const c1 = m.reg.SSPCON1;
       if (!(c1 & 0x20)) { m.warnOnce('sspen', 'Écriture dans SSPBUF alors que le MSSP est désactivé (SSPEN = 0 dans SSPCON1) : rien n\'est envoyé', m.S.L); m.reg.SSPBUF = v; return v; }
-      if ((c1 & 15) > 3) { m.warnOnce('sspm', 'MSSP pas en mode SPI maître (SSPM = 0000 à 0011) : seul le SPI maître est simulé', m.S.L); return v; }
+      if ((c1 & 15) === 8) return m.i2cWrite(v);
+      if ((c1 & 15) > 3) { m.warnOnce('sspm', 'Mode du MSSP non simulé : mets SSPM = 1000 pour l\'I2C maître (SSPCON1 = 0x28)', m.S.L); return v; }
       if (m.sspDone !== Infinity) { m.reg.SSPCON1 |= 0x80; m.warnOnce('wcol', 'Collision SPI (WCOL) : SSPBUF écrit avant la fin de l\'octet précédent — attends SSPIF ou BF', m.S.L); return v; }
       if (m.tris[2] >> 3 & 1 || m.tris[2] >> 5 & 1) m.warnOnce('spitris', 'SPI : RC3 (SCK) et RC5 (SDO) doivent être en sortie (TRISC3 = TRISC5 = 0)', m.S.L);
       const perBit = [1, 4, 16, 2 * ((m.reg.PR2 + 1) * [1, 4, 16, 16][m.reg.T2CON & 3])][c1 & 3];
@@ -222,8 +230,52 @@ class PIC {
     }
     // ADC
     if (C >= this.adcDone) { this.adcDone = Infinity; this.finishADC(); }
-    if (C >= this.sspDone) { this.sspDone = Infinity; reg.PIR1 |= 8; reg.SSPSTAT |= 1; reg.SSPBUF = 0; this.bench.spiByte(this.sspTx, this); }
-    if (this.bench.gbfActive()) this.edgeCheck();
+    if (this.i2.op && C >= this.sspDone) this.i2cEnd();
+    else if (C >= this.sspDone) { this.sspDone = Infinity; reg.PIR1 |= 8; reg.SSPSTAT |= 1; reg.SSPBUF = 0; }
+    if (this.bench.active.has('i2c')) this.bench.i2c.sync(C);
+    if (this.bench.gbfActive() || this.bench.i2cEdges()) this.edgeCheck();
+  }
+  // ----- MSSP en I2C maître (SSPM = 1000) : SCL = Fosc / (4 × (SSPADD + 1)) -----
+  i2cOn() { return (this.reg.SSPCON1 & 0x2F) === 0x28; }
+  i2cBit() { return this.reg.SSPADD + 1; } // période de SCL en cycles
+  i2cReady(what) { // false (et message) si l'opération ne peut pas partir
+    const L = this.S.L, B = this.bench;
+    if (!this.i2cOn()) { this.warnOnce('i2coff', `${what} demandé mais le MSSP n'est pas en I2C maître : SSPCON1 = 0x28 (SSPEN = 1, SSPM = 1000)`, L); return false; }
+    if (this.i2.op) { this.reg.SSPCON1 |= 0x80; this.warnOnce('i2cbusy', `${what} demandé alors que l'opération I2C précédente n'est pas finie : elle est perdue (WCOL = 1). Attends la fin avant (i2c_idle, SSPIF ou bit SEN/PEN/… à 0).`, L); return false; }
+    if (this.reg.SSPADD < 3) this.warnOnce('i2cadd', `SSPADD = ${this.reg.SSPADD} : valeur trop petite. Pour 100 kHz à ${this.fosc / 1e6} MHz : SSPADD = Fosc / (4 × 100 000) − 1 = ${this.fosc / 4e5 - 1}`, L);
+    if ((this.tris[2] & 0x18) !== 0x18) { this.warnOnce('i2ctris', 'I2C : RC3 (SCL) et RC4 (SDA) doivent être en entrée (TRISC3 = TRISC4 = 1), c\'est le MSSP qui les pilote', L); this.i2cFail(); return false; }
+    const w = B.i2cLink();
+    if (w !== 'ok') { this.warnOnce('i2cwire', w === 'swap' ? 'I2C : SDA et SCL sont inversés. SCL va sur RC3 et SDA sur RC4.' : 'I2C : il manque un fil. Sans le module I2C (et ses résistances de rappel) sur RC3 = SCL et RC4 = SDA, le bus reste à 0 (BCLIF = 1).', L); if (w === 'open') { this.i2cFail(); return false; } }
+    return true;
+  }
+  i2cFail() { this.reg.PIR2 |= 8; this.i2.st = 'idle'; this.S.N = this.S.C; }
+  i2cGo(kind, dur, end) { this.i2.op = kind; this.i2.end = end; this.sspDone = this.S.C + dur; this.S.N = this.S.C; }
+  i2cEnd() { const e = this.i2.end; this.i2.op = null; this.sspDone = Infinity; e?.(); this.reg.PIR1 |= 8; }
+  i2cCmd(go) {
+    const r = this.reg, B = this.bench, C = this.S.C, h = this.i2cBit() / 2, i2 = this.i2, N = ['START (SEN)', 'START répété (RSEN)', 'STOP (PEN)', 'Réception (RCEN)', 'Acquittement (ACKEN)'], k = [0, 1, 2, 3, 4].find(b => go >> b & 1);
+    if (!this.i2cReady(N[k])) return;
+    const sda = (t, v) => B.busSet('sda', C + t, v), scl = (t, v) => B.busSet('scl', C + t, v), bit = 1 << k, fin = f => () => { r.SSPCON2 &= ~bit; f?.(); };
+    if (k > 0 && i2.st === 'idle') { this.warnOnce('i2cnostart', `${N[k]} demandé sans START avant : la trame doit commencer par SEN = 1`, this.S.L); return; }
+    r.SSPCON2 |= bit;
+    if (k === 0) { if (i2.st !== 'idle') this.warnOnce('i2crs', 'START demandé alors que la trame précédente n\'est pas terminée : utilise RSEN (START répété) ou envoie d\'abord un STOP', this.S.L); sda(0, 1); scl(h, 1); sda(h, 0); scl(2 * h, 0); r.SSPSTAT = (r.SSPSTAT & ~0x10) | 8; i2.st = 'start'; B.i2c.start(); this.i2cGo('S', 2 * h, fin()); }
+    else if (k === 1) { sda(0, 1); scl(h, 1); sda(2 * h, 0); scl(3 * h, 0); i2.st = 'start'; B.i2c.start(); this.i2cGo('R', 3 * h, fin()); }
+    else if (k === 2) { sda(0, 0); scl(h, 1); sda(2 * h, 1); B.i2c.stop(C + 2 * h); i2.st = 'idle'; this.i2cGo('P', 3 * h, fin(() => { r.SSPSTAT = (r.SSPSTAT & ~8) | 0x10; })); }
+    else if (k === 3) {
+      if (!B.i2c.rw || !B.i2c.sel) this.warnOnce('i2crd', 'Réception demandée mais aucun composant ne parle : envoie d\'abord son adresse avec le bit R/W = 1 (et vérifie l\'ACK)', this.S.L);
+      if (r.SSPSTAT & 1) { r.SSPCON1 |= 0x40; this.warnOnce('i2cov', 'Octet reçu perdu (SSPOV) : lis SSPBUF avant de lancer la réception suivante', this.S.L); }
+      const v = B.i2cLink() === 'ok' ? B.i2c.read(C) : 0xFF; for (let b = 0; b < 8; b++) { sda(2 * h * b, v >> (7 - b) & 1); scl(2 * h * b + h, 1); scl(2 * h * b + 2 * h, 0); } sda(16 * h, 1);
+      this.i2cGo('RX', 16 * h, fin(() => { if (!(r.SSPSTAT & 1)) r.SSPBUF = v; r.SSPSTAT |= 1; })); i2.st = 'rx';
+    } else { const n = r.SSPCON2 >> 5 & 1; sda(0, n); scl(h, 1); scl(2 * h, 0); if (n === 0) sda(2 * h + 0.22e-6 * this.fcy, 1); this.i2cGo('A', 2 * h, fin()); }
+  }
+  i2cWrite(v) {
+    const r = this.reg, B = this.bench, C = this.S.C, h = this.i2cBit() / 2; if (!this.i2cReady('Envoi (SSPBUF)')) return v;
+    if (this.i2.st === 'idle') { this.warnOnce('i2cnostart', 'SSPBUF écrit sans START avant : la trame doit commencer par SEN = 1', this.S.L); return v; }
+    const sda = (t, x) => B.busSet('sda', C + t, x), scl = (t, x) => B.busSet('scl', C + t, x), glitch = 0.22e-6 * this.fcy; // l'esclave lâche SDA avant que le PIC la reprenne : pic de 0,22 µs vu en TP
+    const ack = B.i2cLink() === 'ok' && B.i2c.write(v, C, this.fcy / this.i2cBit());
+    for (let b = 0; b < 8; b++) { sda(2 * h * b, v >> (7 - b) & 1); scl(2 * h * b + h, 1); scl(2 * h * b + 2 * h, 0); }
+    sda(16 * h, ack ? 0 : 1); scl(17 * h, 1); scl(18 * h, 0); sda(18 * h + 0.01, 1); sda(18 * h + glitch, 0);
+    r.SSPBUF = v; r.SSPSTAT |= 5; this.i2.st = 'tx';
+    this.i2cGo('TX', 18 * h, () => { r.SSPSTAT &= ~5; r.SSPCON2 = (r.SSPCON2 & ~0x40) | (ack ? 0 : 0x40); }); return v;
   }
   finishADC() {
     const reg = this.reg; const ch = (reg.ADCON0 >> 3) & 7; const p = AN_PINS[ch];
@@ -248,6 +300,7 @@ class PIC {
     if (this.adcDone !== Infinity) n = Math.min(n, this.adcDone - C);
     if (this.sspDone !== Infinity) n = Math.min(n, this.sspDone - C);
     n = Math.min(n, this.bench.gbfNextEdge(C, this.fcy) - C);
+    if (this.bench.active.has('i2c')) n = Math.min(n, Math.ceil(this.bench.i2c.next(C)) - C);
     return C + Math.max(1, n);
   }
   inputsChanged() { this.edgeCheck(); this.S.N = this.S.C; }
@@ -318,11 +371,13 @@ class PIC {
         n = Math.max(0, Math.round(n)) || 0;
         while (n > 0) { const step = Math.min(n, Math.max(1, S.N - S.C)); S.C += step; n -= step; if (S.C >= S.N) yield* H.ev(); }
       },
+      *brk() { m.brk = true; yield 0; },
       *sleep() { m.sleeping = true; m.log('info', 'SLEEP() : le PIC dort jusqu\'à une interruption', S.L); while (m.sleeping) { S.C = Math.max(S.C, Math.min(S.N, S.frameEnd)); yield* H.ev(); if (m.pendingFlag()) m.sleeping = false; } },
       cyc(n) { S.C += n; return 0; },
       ld(a, i, line) { if (i < 0 || i >= a.length || i !== (i | 0)) throw new RTErr(`accès hors du tableau : indice ${i} (taille ${a.length})`, line); return a[i]; },
       st(a, i, v, line) { if (i < 0 || i >= a.length || i !== (i | 0)) throw new RTErr(`écriture hors du tableau : indice ${i} (taille ${a.length})`, line); a[i] = v; return a[i]; },
       mk(a, o) { return { a, o }; },
+      ref(get, set) { return { a: Object.defineProperty({ length: 1 }, 0, { get, set }), o: 0 }; },
       pc(p) { return p === null ? null : { a: p.a, o: p.o }; },
       np(p, line) { if (!p) throw new RTErr('utilisation d\'un pointeur NULL (non initialisé ?)', line); return p; },
       peq(a, b) { if (a === null || b === null) return a === b; return a.a === b.a && a.o === b.o; },
@@ -350,8 +405,8 @@ const MODULES = {
   pots: { title: 'Module potentiomètres', sigs: ['pot0', 'pot1', 'pot2', 'pot3'] },
   gbf: { title: 'GBF', sigs: ['out'] },
   buzzer: { title: 'Module buzzer', sigs: ['buz'] },
-  dac: { title: 'Module MCP4921 (CNA SPI)', sigs: ['cs', 'sck', 'sdi', 'ldac'] },
-  bnc: { title: 'Module BNC + oscilloscope', sigs: ['ch1', 'ch2'] },
+  i2c: { title: 'Module I2C', sigs: ['scl', 'sda', 'tout', 'sqw'] },
+  bnc: { title: 'Oscilloscope', sigs: ['ch1', 'ch2', 'ch3', 'ch4'] },
 };
 const KEY_LAYOUTS = {
   std: [['1', '2', '3', 'A'], ['4', '5', '6', 'B'], ['7', '8', '9', 'C'], ['*', '0', '#', 'D']],
@@ -410,13 +465,12 @@ class Bench {
     this.opts = { segActiveLow: true, disActiveLow: true, bpActiveLow: true, keyLayout: 'std', lcdStrict: false };
     this.bp = [0, 0, 0, 0]; this.sw = [0, 0, 0, 0]; this.pot = [2.5, 1.2, 3.3, 4.8]; this.keys = new Set();
     this.lcd = new LCD();
-    this.gbf = { f: 1000, wave: 'square', duty: 0.5 };
-    this.hist = { ch1: [], ch2: [] };
-    this.scopeSrc = { ch1: 'pin', ch2: 'pin' };
-    this.dac = { bytes: [], inReg: null, vout: 0, hist: [], prevCs: 1, prevLdac: 1 };
+    this.gbf = { f: 1000, shape: 'square', duty: 0.5, sym: 0.5, amp: 2.5, offset: 2.5, on: true, z: 'hiz' }; // amp : Vpp sur 50 Ω (le double à vide)
+    this.hist = {}; this.bus = { scl: [], sda: [] }; this.i2c = new I2CBoard();
+    this.scopeSrc = { ch1: 'pin', ch2: 'pin', ch3: 'pin', ch4: 'pin' };
     this.buz = { toggles: 0, last: null };
     this.seg = { on: [0, 1, 2, 3].map(() => new Float64Array(8)), mask: [0, 0, 0, 0], lastC: 0, frameC: 0 };
-    this.warn = () => { };
+    this.warn = () => { }; this.i2c.warn = (k, m) => this.warn(k, m);
     this.rebuild();
   }
   pin(mod, sig) { return this.active.has(mod) ? this.wiring[mod][sig] : null; }
@@ -424,6 +478,7 @@ class Bench {
     // index broche -> signaux
     this.byPin = {};
     for (const m of this.active) for (const s of MODULES[m].sigs) { const p = this.wiring[m][s]; if (p === null || p === undefined) continue; (this.byPin[p] = this.byPin[p] || []).push([m, s]); }
+    this.i2c.watch.sqw = this.pin('i2c', 'sqw') !== null;
   }
   conflicts() {
     const out = [];
@@ -435,65 +490,54 @@ class Bench {
     }
     return out;
   }
-  // ---- GBF (signal 0/5 V fonction du temps simulé) ----
+  // ---- GBF (fonction du temps simulé) : tension à vide = offset ± amp ----
   gbfActive() { return this.active.has('gbf') && this.wiring.gbf.out !== null && this.wiring.gbf.out !== undefined; }
   gbfPhase(C, fcy) { return C / fcy * this.gbf.f; }
   gbfV(C, fcy) {
-    const g = this.gbf, ph = this.gbfPhase(C, fcy), fr = ph - Math.floor(ph);
-    if (g.wave === 'sine') return 2.5 + 2.5 * Math.sin(2 * Math.PI * ph);
-    if (g.wave === 'triangle') return fr < 0.5 ? 10 * fr : 10 * (1 - fr);
-    return fr < g.duty ? 5 : 0;
+    const g = this.gbf; if (!g.on) return 0;
+    const ph = this.gbfPhase(C, fcy), fr = ph - Math.floor(ph + 1e-9);
+    const x = g.shape === 'sine' ? Math.sin(2 * Math.PI * fr) : g.shape === 'triangle' ? (fr < g.sym ? -1 + 2 * fr / g.sym : 1 - 2 * (fr - g.sym) / (1 - g.sym)) : fr < g.duty ? 1 : -1;
+    return g.offset + g.amp * x;
+  }
+  gbfEdges(thr = 2.5) { // phases de montée et de descente au seuil, ou niveau constant (0 / 1)
+    const g = this.gbf; if (!g.on) return thr <= 0 ? 1 : 0;
+    const x = (thr - g.offset) / Math.max(1e-9, g.amp); if (x > 1) return 0; if (x <= -1) return 1;
+    if (g.shape === 'sine') { const a = Math.asin(x) / (2 * Math.PI); return [a, 0.5 - a]; }
+    if (g.shape === 'triangle') return [g.sym * (x + 1) / 2, 1 - (1 - g.sym) * (x + 1) / 2];
+    return [0, g.duty];
   }
   gbfLevel(C, fcy) { // niveau logique cohérent avec gbfNextEdge (évite les erreurs d'arrondi)
-    const ph = this.gbfPhase(C, fcy), fr = ph - Math.floor(ph), [e0, e1] = this.gbfEdges();
-    return fr >= e0 && fr < e1 ? 1 : 0;
+    const e = this.gbfEdges(); if (e === 0 || e === 1) return e;
+    const ph = this.gbfPhase(C, fcy) - e[0] + 1e-9, fr = ph - Math.floor(ph); return fr < e[1] - e[0] ? 1 : 0;
   }
-  gbfEdges() { const g = this.gbf; return g.wave === 'sine' ? [0, 0.5] : g.wave === 'triangle' ? [0.25, 0.75] : [0, g.duty]; }
   gbfNextEdge(C, fcy) {
     if (!this.gbfActive() || !(this.gbf.f > 0)) return Infinity;
-    const per = fcy / this.gbf.f, ph = C / per, k = Math.floor(ph), fr = ph - k;
-    const [e0, e1] = this.gbfEdges();
-    let nx = fr < e0 ? k + e0 : fr < e1 ? k + e1 : k + 1 + e0;
-    let c = Math.ceil(nx * per); if (c <= C) c = C + 1; return c;
+    const e = this.gbfEdges(); if (e === 0 || e === 1) return Infinity;
+    const per = fcy / this.gbf.f, k = Math.floor(C / per);
+    let n = Infinity; for (let q = k - 1; q <= k + 2; q++) for (const x of e) { const c = Math.ceil((q + x) * per - 1e-6); if (c > C) n = Math.min(n, c); }
+    return Math.max(C + 1, n);
   }
-  spiByte(b, pic) {
-    if (!this.active.has('dac')) return;
-    const cs = this.pin('dac', 'cs'); if (cs === null || pic.pinOut(cs) !== 0) return;
-    if (this.pin('dac', 'sck') !== 19 || this.pin('dac', 'sdi') !== 21) { pic.warnOnce('dacwire', 'MCP4921 : SCK doit être relié à RC3 (SCK) et SDI à RC5 (SDO), sinon il ne reçoit rien', pic.S.L); return; }
-    this.dac.bytes.push(b);
-  }
-  dacUpdate(C) {
-    const d = this.dac; if (!d.inReg) return;
-    const { cfg, data } = d.inReg;
-    const v = (cfg & 1) ? Math.min(5, data / 4096 * 5 * ((cfg & 2) ? 1 : 2)) : 0;
-    d.vout = v; const last = d.hist[d.hist.length - 1];
-    if (!last || last[1] !== v) { d.hist.push([C, v]); if (d.hist.length > 80000) d.hist.splice(0, 30000); }
-  }
-  dacPins(C, pic) {
-    const d = this.dac, csP = this.pin('dac', 'cs'), ldP = this.pin('dac', 'ldac');
-    const cs = csP === null ? 1 : (pic.pinOut(csP) ?? 1), ld = ldP === null ? 0 : (pic.pinOut(ldP) ?? 1);
-    if (cs === 0 && d.prevCs === 1) d.bytes = [];
-    if (cs === 1 && d.prevCs === 0) {
-      if (d.bytes.length >= 2) { const wd = (d.bytes[d.bytes.length - 2] << 8) | d.bytes[d.bytes.length - 1]; d.inReg = { cfg: wd >> 12, data: wd & 0xFFF }; if (wd & 0x8000) pic.warnOnce('dacab', 'MCP4921 : bit 15 (A/B) à 1 — le MCP4921 n\'a que la voie A, il faut ce bit à 0', pic.S.L); if (ld === 0) this.dacUpdate(C); }
-      else if (d.bytes.length === 1) pic.warnOnce('dac1', 'MCP4921 : CS remonté après un seul octet, il en faut 2 (16 bits : 4 bits de config + 12 bits de donnée)', pic.S.L);
-      d.bytes = [];
-    }
-    if (ld === 0 && d.prevLdac === 1 && cs === 1) this.dacUpdate(C);
-    d.prevCs = cs; d.prevLdac = ld;
-  }
+  gbfRange() { const g = this.gbf; return g.on ? [g.offset - g.amp, g.offset + g.amp] : [0, 0]; }
+  // ---- bus I2C ----
+  i2cLink() { const a = this.pin('i2c', 'scl'), b = this.pin('i2c', 'sda'); return a === 19 && b === 20 ? 'ok' : a === 20 && b === 19 ? 'swap' : 'open'; }
+  i2cEdges() { return this.active.has('i2c') && (this.wiring.i2c.tout !== null || this.wiring.i2c.sqw !== null); }
+  busSet(l, C, v) { pushH(this.bus[l], C, v); }
+  busAt(l, C) { const h = this.bus[l], i = idxAt(h, C); return i < 0 ? 1 : h[i][1]; }
+  i2cIdle(C, pic) { if (pic.i2cOn() && this.i2cLink() !== 'open') for (const l of ['scl', 'sda']) if (!this.bus[l].length) this.busSet(l, C, 1); }
   buzFreq(pic) {
     const p = this.pin('buzzer', 'buz'); if (p === null || !pic) return 0;
     if (p === 18 && pic.pwmActive() && !(pic.tris[2] >> 2 & 1)) { const w = pic.pwm(); return w.Th > 0 && w.Th < w.T ? w.f : 0; }
     return this.buz.f || 0;
   }
-  reset() { this.hist = { ch1: [], ch2: [] }; this.dac = { bytes: [], inReg: null, vout: 0, hist: [], prevCs: 1, prevLdac: 1 }; this.buz = { toggles: 0, last: null, f: 0, t0: 0 }; this.lcd.reset(); const s = this.seg; s.on.forEach(a => a.fill(0)); s.mask = [0, 0, 0, 0]; s.lastC = 0; s.frameC = 0; }
+  reset(fcy = 1e6) { this.hist = {}; this.bus = { scl: [], sda: [] }; this.i2c.reset(fcy); this.buz = { toggles: 0, last: null, f: 0, t0: 0 }; this.lcd.reset(); const s = this.seg; s.on.forEach(a => a.fill(0)); s.mask = [0, 0, 0, 0]; s.lastC = 0; s.frameC = 0; }
   extLevel(p, pic) {
     const l = this.byPin[p]; if (!l) return null;
     for (const [m, s] of l) {
       if (m === 'buttons') { const i = +s[2]; return this.opts.bpActiveLow ? (this.bp[i] ? 0 : 1) : (this.bp[i] ? 1 : 0); }
       if (m === 'switches') return this.sw[+s[1]];
       if (m === 'pots') return this.pot[+s[3]] >= 2.0 ? 1 : 0;
-      if (m === 'gbf') return this.gbfLevel(pic.S.C, pic.fcy);
+      if (m === 'gbf') { const [a, b] = this.gbfRange(); if (a < -0.3 || b > 5.3) pic.warnOnce('gbfv', `GBF : le signal va de ${a.toFixed(1)} V à ${b.toFixed(1)} V. Une entrée du PIC n'accepte que 0 à 5 V : règle l'amplitude à 5 Vpp et l'offset à 2,5 V.`, null); return this.gbfLevel(pic.S.C, pic.fcy); }
+      if (m === 'i2c') return s === 'tout' ? this.i2c.temp.level() : s === 'sqw' ? this.i2c.rtc.level(pic.S.C) : this.busAt(p === 19 ? 'scl' : 'sda', pic.S.C);
       if (m === 'keypad') {
         const isRow = s[0] === 'r', idx = +s[1] - 1;
         for (const k of this.keys) {
@@ -520,34 +564,35 @@ class Bench {
     for (const [m, s] of l) { if (m === 'pots') return this.pot[+s[3]]; if (m === 'gbf') return this._pic ? this.gbfV(this._pic.S.C, this._pic.fcy) : 0; }
     return null;
   }
-  // ---- oscilloscope : historique des sorties sur CH1/CH2 ----
+  // ---- oscilloscope : ce que voit chaque sonde ----
   recordScope(C, pic) {
-    for (const ch of ['ch1', 'ch2']) {
+    for (const ch of MODULES.bnc.sigs) {
       const p = this.pin('bnc', ch); if (p === null) continue;
       const v = pic.pinOut(p); if (v === null) continue;
-      const h = this.hist[ch], last = h[h.length - 1];
-      if (!last || last[1] !== v * 5) { h.push([C, v * 5]); if (h.length > 60000) h.splice(0, 20000); }
+      pushH(this.hist[p] = this.hist[p] || [], C, v);
     }
   }
-  scopeV(ch, C, pic) {
-    if (this.scopeSrc[ch] === 'gbf') return this.active.has('gbf') ? this.gbfV(C, pic.fcy) : 0;
-    if (this.scopeSrc[ch] === 'dac') { const h = this.dac.hist; if (!h.length || C < h[0][0]) return 0; let lo = 0, hi = h.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (h[mid][0] <= C) lo = mid; else hi = mid - 1; } return h[lo][1]; }
-    const p = this.pin('bnc', ch); if (p === null) return null;
-    if (p === 18 && pic.pwmActive() && !(pic.tris[2] >> 2 & 1)) { const w = pic.pwm(); return (C % w.T) < w.Th ? 5 : 0; }
-    const out = pic.pinOut(p);
-    if (out === null) {
-      const l = (this.byPin[p] || []);
-      for (const [m, s] of l) { if (m === 'gbf') return this.gbfV(C, pic.fcy); if (m === 'pots') return this.pot[+s[3]]; if (m === 'buttons' || m === 'switches' || m === 'keypad') { const v = this.extLevel(p, pic); return v === null ? 0 : v * 5; } }
-      return 0;
+  // Signal d'une voie : { kind: 'hist', h } (niveaux 0/1), { kind: 'per', per, e, at } (périodique) ou { kind: 'dc', v } ; null si rien n'est branché
+  probe(ch, pic) {
+    const gbf = fcy => { const e = this.gbfEdges(); return { kind: 'per', per: fcy / this.gbf.f, t0: 0, e: Array.isArray(e) ? e : null, edges: thr => this.gbfEdges(thr), smooth: this.gbf.on && this.gbf.shape !== 'square', at: C => this.gbfV(C, fcy), min: this.gbfRange()[0], max: this.gbfRange()[1] }; };
+    if (this.scopeSrc[ch] === 'gbf') return this.active.has('gbf') ? gbf(pic ? pic.fcy : 1e6) : null;
+    const p = this.pin('bnc', ch); if (p === null || !pic) return null;
+    const sq = (per, e, t0 = 0) => ({ kind: 'per', per, t0, e, edges: () => e, at: C => { const x = (C - t0) / per - e[0] + 1e-9, f = x - Math.floor(x); return f < e[1] - e[0] ? 5 : 0; }, min: 0, max: 5 });
+    if (p === 18 && pic.pwmActive() && !(pic.tris[2] >> 2 & 1)) { const w = pic.pwm(); return w.Th <= 0 ? { kind: 'dc', v: 0 } : w.Th >= w.T ? { kind: 'dc', v: 5 } : sq(w.T, [0, w.Th / w.T]); }
+    if ((p === 19 || p === 20) && pic.i2cOn() && (pic.tris[2] >> (p & 7) & 1)) { const h = this.bus[p === 19 ? 'scl' : 'sda']; const o = p === 19 ? 20 : 19, mate = ['ch1', 'ch2', 'ch3', 'ch4'].findIndex(c => this.pin('bnc', c) === o); return h.length ? { kind: 'hist', h, od: true, mate } : { kind: 'dc', v: this.i2cLink() === 'open' ? 0 : 5 }; }
+    if (pic.pinOut(p) !== null) return { kind: 'hist', h: this.hist[p] || [] };
+    for (const [m, s] of this.byPin[p] || []) {
+      if (m === 'gbf') return gbf(pic.fcy);
+      if (m === 'pots') return { kind: 'dc', v: this.pot[+s[3]] };
+      if (m === 'i2c' && s === 'sqw') { const f = this.i2c.rtc.sqwF(); return f ? sq(pic.fcy / f, [0.5, 1], this.i2c.rtc.t0) : { kind: 'dc', v: this.i2c.rtc.level(pic.S.C) * 5 }; }
+      if (m === 'i2c' && s === 'tout' && this.i2c.temp.outH.length) return { kind: 'hist', h: this.i2c.temp.outH };
+      if (m !== 'bnc') return { kind: 'dc', v: (this.extLevel(p, pic) ?? 0) * 5 };
     }
-    const h = this.hist[ch]; if (!h.length || C < h[0][0]) return h.length ? h[0][1] : out * 5;
-    let lo = 0, hi = h.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (h[mid][0] <= C) lo = mid; else hi = mid - 1; }
-    return h[lo][1];
+    return { kind: 'dc', v: 0 };
   }
   onPins(C, pic) {
     this._pic = pic;
     if (this.active.has('bnc')) this.recordScope(C, pic);
-    if (this.active.has('dac')) this.dacPins(C, pic);
     if (this.active.has('buzzer')) { const p = this.pin('buzzer', 'buz'); if (p !== null) { const v = pic.pinOut(p); if (v !== null && v !== this.buz.last) { this.buz.toggles++; this.buz.last = v; } } }
     if (this.active.has('seg7')) this.segUpdate(C, pic);
     if (this.active.has('lcd')) this.lcdUpdate(C, pic);
@@ -610,14 +655,30 @@ class Sim {
     pic.prog = this.prog;
   }
   start() {
-    this.pic.reset(); this.bench.reset(); this.bench._pic = this.pic; this.bench.warn = (k, m) => this.pic.warnOnce(k, m, this.pic.S.L);
+    this.pic.reset(); this.bench.reset(this.pic.fcy); this.bench._pic = this.pic; this.bench.warn = (k, m) => this.pic.warnOnce(k, m, this.pic.S.L);
     const prog = this.prog;
     this.gen = (function* () { yield* prog.init(); yield* prog.main(); })();
     this.state = 'run';
     this.pic.pinsChanged();
+    this.pic.edgeCheck(); // niveau de départ des entrées : sinon le premier front est perdu
   }
+  // ----- mode Debug : points d'arrêt (lignes) et pas à pas -----
+  debug(bps) {
+    const S = this.pic.S; this.bps = bps; this.stepMode = null;
+    S.D = (l, prim, loop) => {
+      if (prim && this.bps.has(l)) return true;
+      const s = this.stepMode; if (!s) return false;
+      if (s.k === 'any') return true;
+      if (s.k === 'cursor') return prim && l === s.l;
+      if (s.k === 'out') return S.depth < s.d;
+      if (S.depth > s.d && s.k === 'over') return false;
+      return S.depth !== s.d || l !== s.l || (loop && s.n++ > 0);
+    };
+  }
+  arm(k, l) { const S = this.pic.S; this.stepMode = { k, d: S.depth, l: l || S.L, n: 0 }; }
   runCycles(n) {
     if (this.state !== 'run') return;
+    this.pic.brk = false;
     const S = this.pic.S;
     S.frameEnd = S.C + Math.max(1, Math.round(n));
     S.N = Math.min(S.frameEnd, this.pic.nextEvent());
@@ -630,6 +691,7 @@ class Sim {
       else { this.log('error', 'Erreur interne du simulateur : ' + e.message, S.L); console.error(e); }
     }
     this.pic.sync();
+    if (this.pic.brk) this.stepMode = null;
   }
 }
 return { PIC, Bench, Sim, LCD, SFR, MODULES, KEY_LAYOUTS, PORTS, PMASK, pinName, pinIdx, ALL_PINS, AN_PINS, PCFG, RTErr };

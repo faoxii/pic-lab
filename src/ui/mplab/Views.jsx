@@ -1,0 +1,68 @@
+// Panneaux du bas : Variables, Output, Call Stack, Breakpoints et vues mémoire
+import { useEffect, useRef, useState, useMemo, Fragment } from 'react';
+import { useStore, engine, SFR } from '../../state.js';
+import { CONFIG, configOf, configSource, SFR_ADDR } from '../../engine/project.js';
+import { Ic } from './icons.jsx';
+import { SFRS, dataMem, fmt, hx, look, parseVal, readSfr } from './data.js';
+const S = () => useStore.getState();
+// En marche, MPLAB X ne relit pas le PIC : les valeurs se mettent à jour à l'arrêt
+export function useHalt() { const k = useStore(s => s.state + s.simTime * (s.state === 'pause') + s.curLine + s.dbg), [n, setN] = useState(0); return [k + ':' + n, () => setN(x => x + 1)]; }
+const live = () => S().dbg && S().state !== 'run';
+
+// dit pourquoi les valeurs sont vides, avec le bouton qui règle le problème
+function NoDebug() {
+  const dbg = useStore(s => s.dbg), run = useStore(s => s.state === 'run' || s.state === 'pause'), busy = useStore(s => s.busy);
+  return <div className="mx-nodbg"><span>{dbg ? 'Le programme tourne. Clique sur Pause, ou attends un point d\'arrêt, pour lire les valeurs.' : run ? 'Le programme tourne sans le débogueur (Run ou Make and Program). Pour lire les variables, il faut le lancer en Debug.' : 'Aucun Debug en cours : rien à lire pour l\'instant.'}</span>
+    {dbg ? <button onClick={() => S().dbgPause()}><Ic n="pause" s={15} /> Pause</button> : <><button disabled={!!busy} onClick={() => S().ideGo('debug')}><Ic n="debug" s={15} /> Debug Main Project</button><button onClick={() => S().guideStart()}>Exemple guidé</button></>}</div>;
+}
+export function Variables({ menu }) {
+  const watches = useStore(s => s.watches), dbg = useStore(s => s.dbg), [tick, redo] = useHalt(), [open, setOpen] = useState({}), [edit, setEdit] = useState(null), [cols, setCols] = useState({}), [nw, setNw] = useState(''), [sel, setSel] = useState(''), last = useRef({});
+  if (!dbg) last.current = {};
+  const f = dbg && engine.sim?.pic.S.F.at(-1), loc = live() && f ? [...f.v.keys()].filter(n => !watches.some(w => w.n === n)) : [];
+  const set = (n, base) => S().setWatches(watches.map(w => w.n === n ? { ...w, base } : w));
+  const row = (n, base, d, w, label) => {
+    const r = look(n), isOpen = open[n], v = live() ? fmt(r, base) : last.current[n + base] ?? ''; const old = last.current[n + base], chg = live() && old !== undefined && old !== v; if (live()) queueMicrotask(() => { last.current[n + base] = v; });
+    const vm = e => { e.preventDefault(); setSel(n); const B = [['hex', 'Hexadecimal'], ['dec', 'Decimal'], ['bin', 'Binary'], ['char', 'Character']]; menu(e, [['New Watch...', '', () => useStore.setState({ dlg: { k: 'watch' } }), 'newwatch'], ['Delete', 'Suppr', w ? () => S().setWatches(watches.filter(x => x !== w)) : 0], ['Delete All', '', () => S().setWatches([])], '-', ['Display Value As', '', B.map(([k, l]) => [(base === k ? '● ' : '') + l, '', w ? () => set(n, k) : 0])], '-', ...[['dec', 'Decimal'], ['bin', 'Binary'], ['char', 'Char']].map(([k, l]) => [(cols[k] ? '✓ ' : '') + `Colonne ${l}`, '', () => setCols({ ...cols, [k]: !cols[k] })])]); };
+    return <Fragment key={(w ? 'w' : 'l') + n}><tr className={sel === n ? 'on' : ''} onClick={() => setSel(n)} onContextMenu={vm}>
+      <td style={{ paddingLeft: 4 + d * 18 }}>{r?.kids?.length ? <button className="mx-pm" aria-label={isOpen ? 'Replier' : 'Déplier'} onClick={() => setOpen({ ...open, [n]: !isOpen })}>{isOpen ? '−' : '+'}</button> : <i className="mx-pm0" />}<Ic n="watch" s={14} /> {label || n}</td><td>{r ? r.type : dbg ? 'Out of Scope' : ''}</td><td>{r?.addr != null ? '0x' + r.addr.toString(16).toUpperCase() : ''}</td>
+      <td className={chg ? 'chg' : ''} onDoubleClick={() => { if (!live()) return S().say(S().dbg ? 'Clique d\'abord sur Pause pour changer une valeur.' : 'Le Debug n\'est pas lancé : clique sur Debug Main Project, puis sur Pause.'); if (r?.set) setEdit({ n, v }); }}>{edit?.n === n ? <input autoFocus value={edit.v} onChange={e => setEdit({ n, v: e.target.value })} onBlur={() => setEdit(null)} onKeyDown={e => { if (e.key === 'Escape') setEdit(null); if (e.key === 'Enter') { const x = parseVal(edit.v); if (x === null) return S().say('Valeur illisible : écris par exemple 12, 0x0C ou 0b1100.'); r.set(x); setEdit(null); engine.sim.pic.pinsChanged(); useStore.setState({ wv: S().wv + 1 }); redo(); } }} /> : v}</td>
+      {['dec', 'bin', 'char'].filter(k => cols[k]).map(k => <td key={k}>{live() ? fmt(r, k) : ''}</td>)}</tr>
+      {isOpen && r?.kids?.map(k => row(k.full, k.full.includes('bits.') && base === 'hex' ? 'bin' : base, d + 1, null, k.n))}</Fragment>;
+  };
+  return <div className="mx-vars" data-tick={tick}><div className="mx-side"><button title="New Watch" onClick={() => useStore.setState({ dlg: { k: 'watch' } })}><Ic n="newwatch" /></button><button title="Relire les valeurs" onClick={redo}><Ic n="refresh" /></button></div>
+    <div className="mx-scroll"><table className="mx-t"><thead><tr><th>Name</th><th>Type</th><th>Address</th><th>Value</th>{[['dec', 'Decimal'], ['bin', 'Binary'], ['char', 'Char']].filter(([k]) => cols[k]).map(([k, l]) => <th key={k}>{l}</th>)}</tr></thead><tbody>
+      {watches.map(w => row(w.n, w.base, 0, w))}{loc.map(n => row(n, 'dec', 0, null))}
+      <tr><td colSpan="7"><i className="mx-pm0" /><Ic n="file" s={14} /> <input className="mx-nw" placeholder="<Enter new watch>" value={nw} onChange={e => setNw(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && nw.trim()) { S().addWatch(nw); setNw(''); } }} /></td></tr></tbody></table>
+      {!live() && <NoDebug />}</div></div>;
+}
+export function Output() {
+  const out = useStore(s => s.out), tab = useStore(s => s.outTab), logs = useStore(s => s.logs), P = S().project(), ref = useRef();
+  useEffect(() => { const e = ref.current; if (!e) return; e.scrollTop = 1e6; const x = e.querySelector('.err'); if (x) e.scrollTop = x.offsetTop - e.offsetTop - 4; }, [out, tab, logs]);
+  const tabs = [...(out.tool.length ? [['tool', 'PICkit 4']] : []), ['build', `${P.name} (Build, Load, ...)`], ...(out.dbg.length ? [['dbg', 'Debugger Console']] : []), ...(useStore.getState().exam ? [] : [['help', 'PIC Lab (aide)']])], cur = tabs.some(t => t[0] === tab) ? tab : 'build', L = cur === 'help' ? logs.map(l => ({ t: (l.l ? `${l.f || 'main.c'}:${l.l}  ` : '') + l.m, c: { error: 'err', warn: 'warn', ok: 'ok' }[l.k] || '', f: l.l && (l.f || 'main.c'), n: l.l })) : out[cur];
+  return <div className="mx-out"><div className="mx-sub">{tabs.map(([k, l]) => <button key={k} className={k === cur ? 'on' : ''} onClick={() => useStore.setState({ outTab: k })}>{l}</button>)}</div><div className="mx-log" ref={ref}>{L.map((l, i) => <div key={i} className={l.c || ''}>{l.f ? <a onClick={() => S().openAt(l.f, l.n)}>{l.t}</a> : l.t || ' '}</div>)}</div></div>;
+}
+export function CallStack() {
+  useHalt(); const F = live() && engine.sim ? [...engine.sim.pic.S.F].reverse() : [], A = engine.asm, cur = useStore(s => s.curLine), at = n => { const x = A?.map ? A.map[n - 1] : { f: A?.first, n }; return x || { f: '', n: 0 }; };
+  return <div className="mx-scroll"><table className="mx-t"><thead><tr><th>Name</th><th>Line</th></tr></thead><tbody>{F.map((f, i) => { const p = i ? at(F[i - 1].l) : { f: S().lineFile, n: cur }; return <tr key={i} className={i ? '' : 'b'} onDoubleClick={() => S().openAt(p.f, p.n)}><td><Ic n={i ? 'file' : 'pc'} s={13} /> {f.n}()</td><td>{p.f}:{p.n}</td></tr>; })}</tbody></table>{!F.length && <p className="mx-mut">La pile d'appels s'affiche quand le programme est en pause.</p>}</div>;
+}
+export function Breakpoints() {
+  const bps = useStore(s => s.bps); useStore(s => s.dbg); useStore(s => s.main); const st = S(), list = st.allProjects().flatMap(P => P.files.flatMap(f => (bps[st.fkey(P.id, f.name)] || []).map(n => ({ P, f: f.name, n }))));
+  return <div className="mx-vars"><div className="mx-side"><button title="New Breakpoint" onClick={() => useStore.setState({ dlg: { k: 'bp' } })}><Ic n="bp" /></button></div><div className="mx-scroll"><table className="mx-t"><thead><tr><th>Name</th><th>Project</th><th></th></tr></thead><tbody>{list.map(b => <tr key={b.P.id + b.f + b.n} onDoubleClick={() => { S().openFile(b.P.id, b.f); useStore.setState({ jump: { n: b.n } }); }}><td><Ic n={st.bpBroken(b.P.id, b.f, b.n) ? 'bpx' : 'bp'} s={13} /> {b.f}:{b.n}</td><td>{b.P.name}</td><td><button onClick={() => S().toggleBp(b.n, b.P.id, b.f)}>Delete</button></td></tr>)}</tbody></table>{!list.length && <p className="mx-mut">Clique sur un numéro de ligne dans l'éditeur pour poser un point d'arrêt.</p>}</div></div>;
+}
+const Grid = ({ from, to, mem, w = 3 }) => { const rows = []; for (let a = from; a < to; a += 16) { const b = Array.from(mem.subarray(a - from, a - from + 16)); rows.push(<tr key={a}><td>{hx(a, w)}</td>{b.map((v, i) => <td key={i} className={v ? 'nz' : ''}>{hx(v)}</td>)}<td>{b.map(v => v > 31 && v < 127 ? String.fromCharCode(v) : '.').join('')}</td></tr>); } return <table className="mx-t mono"><thead><tr><th>Address</th>{Array.from({ length: 16 }, (_, i) => <th key={i}>{hx(i)}</th>)}<th>ASCII</th></tr></thead><tbody>{rows}</tbody></table>; };
+const Foot = ({ k, note, f = 'Hex' }) => <div className="mx-foot">Memory <select value={k} onChange={e => S().showView(e.target.value)}>{VIEWS.map(v => <option key={v}>{v}</option>)}</select> Format <select><option>{f}</option></select> <span className="mx-mut">{note}</span></div>;
+export const VIEWS = ['Program Memory', 'File Registers', 'SFRs', 'Configuration Bits', 'EE Data Memory', 'Hardware Stack', 'User ID Memory'];
+export function Memory({ k }) {
+  const [tick] = useHalt(), src = useStore(s => k === 'Configuration Bits' ? s.project().files.filter(f => !f.out).map(f => f.text).join('\n') : ''), [cfg, setCfg] = useState(null), ff = useMemo(() => new Uint8Array(256).fill(255), []);
+  const mem = useMemo(() => k === 'File Registers' && live() ? dataMem() : new Uint8Array(4096), [k, tick]); // eslint-disable-line
+  if (k === 'File Registers') return <div className="mx-col"><div className="mx-scroll"><Grid from={0} to={0x600} mem={mem} /><Grid from={0xF80} to={0x1000} mem={mem.subarray(0xF80)} /></div><Foot k={k} note={live() ? 'Adresses des variables indicatives ; registres aux vraies adresses.' : 'Mets le programme en pause pour lire la mémoire.'} /></div>;
+  if (k === 'Program Memory') return <div className="mx-col"><div className="mx-scroll"><table className="mx-t mono"><thead><tr><th>Line</th><th>Address</th><th>Opcode</th><th>Label</th><th>DisAssy</th></tr></thead><tbody>{Array.from({ length: 128 }, (_, i) => <tr key={i}><td>{i + 1}</td><td>{hx(i * 2, 4)}</td><td>FFFF</td><td /><td>NOP</td></tr>)}</tbody></table></div><Foot k={k} f="Code" note="Mémoire vide : PIC Lab simule ton C directement, il ne fabrique pas de code machine." /></div>;
+  if (k === 'SFRs') return <div className="mx-col"><div className="mx-scroll"><table className="mx-t mono"><thead><tr><th>Address</th><th>Name</th><th>Hex</th><th>Decimal</th><th>Binary</th><th>Char</th></tr></thead><tbody>{SFRS.filter(n => SFR.regs[n].w === 8).sort((a, b) => SFR_ADDR[a] - SFR_ADDR[b]).map(n => { const v = live() ? readSfr(n) : null; return <tr key={n}><td>{hx(SFR_ADDR[n], 3)}</td><td>{n}</td><td>{v === null ? '' : '0x' + hx(v)}</td><td>{v}</td><td>{v === null ? '' : v.toString(2).padStart(8, '0')}</td><td>{v === null ? '' : v > 31 && v < 127 ? `'${String.fromCharCode(v)}'` : '\'.\''}</td></tr>; })}</tbody></table></div><Foot k={k} note={live() ? '' : 'Mets le programme en pause pour lire les registres.'} /></div>;
+  if (k === 'Configuration Bits') {
+    const v = { ...configOf(src), ...cfg }, byte = a => CONFIG.filter(c => c[0] === a).reduce((x, [, f, , o, s]) => x | o[v[f]] << s, 0);
+    const gen = () => { const st = S(); useStore.setState({ out: { ...st.out, build: configSource(v).split('\n').map(t => ({ t })) }, outTab: 'build', bottom: 'Output' }); navigator.clipboard?.writeText(configSource(v)).then(() => st.say('Code copié : colle-le en haut de ton fichier.'), () => { }); };
+    return <div className="mx-col"><div className="mx-scroll"><table className="mx-t mono"><thead><tr><th>Address</th><th>Value</th><th>Field</th><th>Option</th><th>Category</th></tr></thead><tbody>{CONFIG.map(([a, f, , o, , , r], i) => { const first = !i || CONFIG[i - 1][0] !== a; return <tr key={f}><td>{first ? hx(a, 6) : ''}</td><td>{first ? hx(byte(a)) : ''}</td><td>{f}</td><td><select aria-label={f} className={cfg?.[f] ? 'chg' : ''} value={v[f]} onChange={e => setCfg({ ...cfg, [f]: e.target.value })}>{Object.keys(o).map(x => <option key={x}>{x}</option>)}</select></td><td>{r}</td></tr>; })}</tbody></table></div><div className="mx-foot">Memory <select value={k} onChange={e => S().showView(e.target.value)}>{VIEWS.map(x => <option key={x}>{x}</option>)}</select> <button className="def" onClick={gen}>Generate Source Code to Output</button></div></div>;
+  }
+  if (k === 'Hardware Stack') { const F = live() && engine.sim ? engine.sim.pic.S.F : []; return <div className="mx-col"><div className="mx-scroll"><table className="mx-t mono"><thead><tr><th>TOS</th><th>Stack Level</th><th>Appelé depuis</th></tr></thead><tbody>{Array.from({ length: 32 }, (_, i) => <tr key={i}><td>{i === Math.max(0, F.length - 1) ? <Ic n="pc" s={12} /> : ''}</td><td>{i}</td><td>{i && F[i] ? `${F[i].n}() ← ligne ${F[i].l}` : i ? '' : 'Empty'}</td></tr>)}</tbody></table></div><Foot k={k} note="Les 31 niveaux de pile du PIC." /></div>; }
+  return <div className="mx-col"><div className="mx-scroll"><Grid from={0} to={k === 'EE Data Memory' ? 256 : 16} mem={ff} w={2} /></div><Foot k={k} note={k === 'EE Data Memory' ? 'L\'EEPROM n\'est pas simulée.' : ''} /></div>;
+}

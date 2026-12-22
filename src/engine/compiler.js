@@ -1,6 +1,7 @@
+import { xc8Error } from './xc8.js';
 // ===================== Compilateur C (sous-ensemble XC8) -> JS générateurs =====================
 const CC = (() => {
-class CErr extends Error { constructor(msg, line, xc8) { super(msg); this.line = line; this.xc8 = xc8; } }
+class CErr extends Error { constructor(msg, line, xc8) { super(msg); this.line = line; this.xc8 = (xc8 || xc8Error(msg)).replace(/^error: /, ''); } }
 
 // ---------- Types ----------
 const T = {
@@ -468,7 +469,7 @@ function parse(toks) {
       if (sp.q.typedef) typedefs[d.name] = d.ty;
       else if (d.ty.k === 'func') prog.globals.push({ proto: true, name: d.name, ty: d.ty, line: d.line, isr: sp.q.isr });
       else prog.globals.push({ name: d.name, ty: d.ty, init, line: d.line, cnst: sp.q.cnst, ext: sp.q.ext });
-      if (accept(';')) break; if (!accept(',')) throw new CErr('« ; » manquant à la fin de la déclaration', toks[p - 1].line, "error: expected ';' at end of declaration");
+      if (accept(';')) break; if (!accept(',')) throw new CErr('« ; » manquant à la fin de la déclaration', toks[p - 1].line, "error: expected ';' after top level declarator");
     }
   }
   return prog;
@@ -490,7 +491,7 @@ function costOp(op, t) {
 }
 
 const HC = { div: (a, b) => { if (!b) throw 0; return Math.trunc(a / b); }, mod: (a, b) => { if (!b) throw 0; return a % b; } };
-function generate(prog, sfr, warn) {
+function generate(prog, sfr, warn, dbg) {
   // sfr: { regs:{NAME:{w:8|16}}, bits:{ 'PORTBbits':{RB0:[reg,pos,w]...} }, flat:{RB0:[reg,pos,w]} }
   const lines = []; let uid = 0;
   const globalScope = new Map(); const funcs = new Map();
@@ -637,9 +638,13 @@ function generate(prog, sfr, warn) {
         if (e.op === '&') {
           const x = e.x;
           if (x.e === 'idx') { const r = binArith('+', gen(x.a), gen(x.i), line); return r; }
+          if (x.e === 'id') { // adresse d'une variable simple : référence à lecture / écriture
+            const v = lookup(x.name);
+            if (v && v.kind === 'var') { if (v.cnst) warn(`adresse d'une variable const : ${x.name}`, line); return { c: `H.ref(()=>${v.js},$v=>{${v.js}=${isAddr(v.ty) ? '$v' : wrap(v.ty, '$v')};})`, t: T.ptr(v.ty) }; }
+          }
           const g = gen(x);
           if (g.t.k === 'arr') return { c: `H.mk(${g.addr.a},${g.addr.o})`, t: T.ptr(g.t.of) };
-          throw new CErr('l\'opérateur & sur une variable simple n\'est pas supporté (passe plutôt par une variable globale ou un tableau)', line);
+          throw new CErr('l\'opérateur & marche sur une variable ou une case de tableau, pas sur un registre du PIC', line);
         }
         if (e.op === '*') { const lv = lvalue(e); return { c: `(${lv.prep}${lv.get})`, t: lv.t }; }
         const x = gen(e.x);
@@ -834,26 +839,43 @@ function generate(prog, sfr, warn) {
 
   // ---- statements ----
   let loopDepth = 0, switchDepth = 0;
-  function costStmt(c) { return c ? `S.C+=${c};` : ''; }
+  // Mode Debug : un test d'arrêt avant chaque instruction. `prim` = première instruction de la ligne (point d'arrêt), `loop` = condition d'une boucle
+  const execLines = new Set(), locals = [];
+  const brkTest = (l, loop) => { const prim = !execLines.has(l); execLines.add(l); return `S.D(${l},${prim},${!!loop})`; };
+  const brk = l => dbg ? `if(${brkTest(l)})yield* H.brk();` : '', brkX = l => dbg ? `${brkTest(l, true)}?(yield* H.brk()):0,` : '';
+  const local = (name, js, ty) => { if (!dbg) return ''; locals.push({ name, ty: tname(ty), arr: ty.k === 'arr', t: ty }); return `$f.v.set(${JSON.stringify(name)},[${locals.length - 1},()=>${js}${ty.k === 'int' || ty.k === 'float' ? `,v=>{${js}=${conv({ c: 'v', t: ty.k === 'int' ? S32 : T.flt }, ty.k === 'int' && ty.bits === 32 ? S32 : ty, 0)};}` : ''}]);`; };
+  // le temps avance d'événement en événement : une interruption peut couper un calcul long, comme sur le vrai PIC
+  function costStmt(c) { return c ? `if(S.C+${c}>=S.N)yield* H.delay(${c});else S.C+=${c};` : ''; }
+  // comme Clang, on continue après une instruction fausse pour montrer toutes les erreurs d'un coup
+  const errs = [];
   function genStmt(s, ind) {
+    const n = fnState.scopes.length, ld = loopDepth, sd = switchDepth;
+    try { genStmt1(s, ind); }
+    catch (e) {
+      if (!(e instanceof CErr)) throw e;
+      errs.push(e); fnState.scopes.length = n; loopDepth = ld; switchDepth = sd;
+      if (s.s === 'decl') for (const d of s.decls) { const sc = fnState.scopes[n - 1]; if (d.name && !sc.has(d.name)) sc.set(d.name, { kind: 'var', js: '$x', ty: d.ty }); }
+    }
+  }
+  function genStmt1(s, ind) {
     const pad = '  '.repeat(ind);
-    const L = `S.L=${s.line};`;
+    const L0 = `S.L=${s.line};`, L = ['empty', 'block', 'while', 'do', 'for', 'decl'].includes(s.s) ? L0 : L0 + brk(s.line);
     switch (s.s) {
       case 'empty': return;
       case 'block': fnState.scopes.push(new Map()); for (const x of s.body) genStmt(x, ind); fnState.scopes.pop(); return;
       case 'expr': { cost = 0; const x = gen(s.x); emit(`${pad}${L}${costStmt(cost)}${x.c};`); return; }
       case 'asm': emit(`${pad}${L}yield* H.delay(${s.n});`); return;
-      case 'decl': for (const d of s.decls) genLocalDecl(d, pad, L); return;
+      case 'decl': for (const d of s.decls) genLocalDecl(d, pad, d.init && !d.stat ? L0 + brk(s.line) : L0); return;
       case 'if': {
         cost = 0; const c = gen(s.c); cost += 2;
-        emit(`${pad}${L}S.C+=${cost};if(${c.c}){`);
+        emit(`${pad}${L}${costStmt(cost)}if(${c.c}){`);
         fnState.scopes.push(new Map()); genStmt(s.a, ind + 1); fnState.scopes.pop();
         if (s.b) { emit(`${pad}}else{`); fnState.scopes.push(new Map()); genStmt(s.b, ind + 1); fnState.scopes.pop(); }
         emit(`${pad}}`); return;
       }
       case 'while': {
         cost = 0; const c = gen(s.c); const k = cost + 2;
-        emit(`${pad}${L}while((S.C>=S.N?(yield* H.ev()):0,S.L=${s.line},S.C+=${k},${c.c})){`);
+        emit(`${pad}${L}while((S.L=${s.line},${brkX(s.line)}S.C+${k}>=S.N?(yield* H.delay(${k})):(S.C+=${k}),${c.c})){`);
         loopDepth++; fnState.scopes.push(new Map()); genStmt(s.body, ind + 1); fnState.scopes.pop(); loopDepth--;
         emit(`${pad}}`); return;
       }
@@ -861,7 +883,7 @@ function generate(prog, sfr, warn) {
         emit(`${pad}${L}do{`);
         loopDepth++; fnState.scopes.push(new Map()); genStmt(s.body, ind + 1); fnState.scopes.pop(); loopDepth--;
         cost = 0; const c = gen(s.c); const k = cost + 2;
-        emit(`${pad}}while((S.C>=S.N?(yield* H.ev()):0,S.L=${s.line},S.C+=${k},${c.c}));`); return;
+        emit(`${pad}}while((S.L=${s.line},${brkX(s.line)}S.C+${k}>=S.N?(yield* H.delay(${k})):(S.C+=${k}),${c.c}));`); return;
       }
       case 'for': {
         fnState.scopes.push(new Map());
@@ -869,7 +891,7 @@ function generate(prog, sfr, warn) {
         if (s.init) genStmt(s.init, ind + 1);
         cost = 0; const c = s.c ? gen(s.c) : { c: '1' }; const kc = cost + 2;
         cost = 0; const u = s.upd ? gen(s.upd) : null; const ku = cost + 2;
-        emit(`${pad}for(;(S.C>=S.N?(yield* H.ev()):0,S.L=${s.line},S.C+=${kc},${c.c});${u ? `S.C+=${ku},${u.c}` : `S.C+=2`}){`);
+        emit(`${pad}for(;(S.L=${s.line},${brkX(s.line)}S.C+${kc}>=S.N?(yield* H.delay(${kc})):(S.C+=${kc}),${c.c});${u ? `S.C+${ku}>=S.N?(yield* H.delay(${ku})):(S.C+=${ku}),${u.c}` : `S.C+=2`}){`);
         loopDepth++; fnState.scopes.push(new Map()); genStmt(s.body, ind + 1); fnState.scopes.pop(); loopDepth--;
         emit(`${pad}}}`);
         fnState.scopes.pop(); return;
@@ -877,7 +899,7 @@ function generate(prog, sfr, warn) {
       case 'switch': {
         cost = 0; const c = gen(s.c); cost += 6;
         if (s.body.s !== 'block') throw new CErr('le corps du switch doit être un bloc { }', s.line);
-        emit(`${pad}${L}S.C+=${cost};switch(${conv(c, promote(c.t), s.line)}){`);
+        emit(`${pad}${L}${costStmt(cost)}switch(${conv(c, promote(c.t), s.line)}){`);
         switchDepth++; fnState.scopes.push(new Map());
         const seen = new Set();
         for (const x of s.body.body) {
@@ -894,9 +916,9 @@ function generate(prog, sfr, warn) {
       case 'return': {
         const rt = fnState.ret;
         if (s.x) {
-          if (rt.k === 'void') throw new CErr('return avec une valeur dans une fonction void', s.line);
+          if (rt.k === 'void') throw new CErr('return avec une valeur dans une fonction void', s.line, `void function '${fnState.name}' should not return a value [-Wreturn-type]`);
           cost = 0; const x = gen(s.x); const v = rt.k === 'ptr' ? `H.pc(${ptrValue(x, s.line)})` : conv(x, rt, s.line);
-          emit(`${pad}${L}S.C+=${cost + 3};return ${v};`);
+          emit(`${pad}${L}${costStmt(cost + 3)}return ${v};`);
         } else { if (rt.k !== 'void') warn('return sans valeur dans une fonction qui doit renvoyer une valeur', s.line); emit(`${pad}${L}S.C+=3;return 0;`); }
         return;
       }
@@ -955,7 +977,7 @@ function generate(prog, sfr, warn) {
     }
     if (d.ty.k === 'arr') {
       cost = 0; const a = initArray(d.ty, d.init, d.line);
-      emit(`${pad}${L}S.C+=${2 + sizeOf(a.ty)};let ${js}=${a.code};`);
+      emit(`${pad}${L}S.C+=${2 + sizeOf(a.ty)};let ${js}=${a.code};${local(d.name, js, a.ty)}`);
       scope.set(d.name, { kind: 'arr', js, ty: a.ty, cnst: d.cnst });
       return;
     }
@@ -966,7 +988,7 @@ function generate(prog, sfr, warn) {
       const g = gen(d.init); if (d.ty.k !== 'ptr') checkNarrow({ t: d.ty }, g, d.line);
       v = d.ty.k === 'ptr' ? `H.pc(${ptrValue(g, d.line)})` : conv(g, d.ty, d.line); cost += sizeOf(d.ty);
     }
-    emit(`${pad}${L}${costStmt(cost)}let ${js}=${v};`);
+    emit(`${pad}${L}${costStmt(cost)}let ${js}=${v};${local(d.name, js, d.ty)}`);
     scope.set(d.name, { kind: 'var', js, ty: d.ty, cnst: d.cnst });
   }
 
@@ -1007,19 +1029,21 @@ function generate(prog, sfr, warn) {
       if (f.low) { if (isrL) throw new CErr('deux routines d\'interruption basse priorité', f.line); isrL = info.js; }
       else { if (isrH) throw new CErr('deux routines d\'interruption haute priorité', f.line); isrH = info.js; }
     }
-    fnState = { scopes: [new Map()], ntmp: 0, ret: f.ty.ret };
+    fnState = { scopes: [new Map()], ntmp: 0, ret: f.ty.ret, name: f.name };
     const params = f.ty.params.map(pp => { if (!pp.name) throw new CErr('paramètre sans nom', f.line); const js = `p_${id(pp.name)}_${uid++}`; fnState.scopes[0].set(pp.name, { kind: 'var', js, ty: pp.ty }); return js; });
+    const plocs = f.ty.params.map((pp, i) => local(pp.name, params[i], pp.ty)).join('');
     const start = lines.length;
     loopDepth = 0; switchDepth = 0;
     genStmt(f.body, 1);
     const body = lines.splice(start);
     const tmps = Array.from({ length: fnState.ntmp }, (_, i) => '$t' + i);
-    fnCodes.push(`function* ${info.js}(${params.join(',')}){\n  ${tmps.length ? 'let ' + tmps.join(',') + ';' : ''}S.C+=2;if(S.C>=S.N)yield* H.ev();S.depth++;if(S.depth>31)H.stack(${f.line});try{\n${body.join('\n')}\n  }finally{S.depth--;}\n  return 0;}`);
+    fnCodes.push(`function* ${info.js}(${params.join(',')}){\n  ${dbg ? `const $l=S.L,$f={n:${JSON.stringify(f.name)},l:$l,v:new Map()};S.F.push($f);${plocs}` : ''}${tmps.length ? 'let ' + tmps.join(',') + ';' : ''}S.C+=2;if(S.C>=S.N)yield* H.ev();S.depth++;if(S.depth>31)H.stack(${f.line});try{\n${body.join('\n')}\n  }finally{S.depth--;${dbg ? 'S.F.pop();S.L=$l;' : ''}}\n  return 0;}`);
   }
   for (const [n, f] of funcs) if (!f.defined) {
     // utilisée ?
     fnCodes.push(`function* ${f.js}(){H.undef("${n}");}`);
   }
+  if (errs.length) { errs[0].all = errs; throw errs[0]; }
   const main = funcs.get('main');
   if (!main || !main.defined) throw new CErr('fonction main() introuvable', 1);
   if (main.ty.params.length) warn('main() ne devrait pas avoir de paramètres sur un PIC', main.line);
@@ -1034,12 +1058,13 @@ ${fnCodes.join('\n')}
 function* $init(){${initT.length ? 'let ' + initT.join(',') + ';' : ''}${globInit.join('\n')}}
 return {
   init:$init, main:${main.js}, isrH:${isrH || 'null'}, isrL:${isrL || 'null'},
-  watch:()=>[${watch.map(w => `[${JSON.stringify(w.name)},${w.js}]`).join(',')}]
+  watch:()=>[${watch.map(w => `[${JSON.stringify(w.name)},${w.js}]`).join(',')}]${dbg ? `,
+  poke:(i,v)=>{switch(i){${watch.map((w, i) => w.ty.k === 'int' || w.ty.k === 'float' ? `case ${i}:${w.js}=${conv({ c: 'v', t: w.ty.k === 'int' ? S32 : T.flt }, w.ty.k === 'int' && w.ty.bits === 32 ? S32 : w.ty, 0)};return true;` : '').join('')}}return false;}` : ''}
 };`;
-  return { js, watchInfo: watch.map(w => ({ name: w.name, ty: tname(w.ty), arr: !!w.arr, t: w.ty })), hasIsrH: !!isrH, hasIsrL: !!isrL };
+  return { js, watchInfo: watch.map(w => ({ name: w.name, ty: tname(w.ty), arr: !!w.arr, t: w.ty, size: sizeOf(w.ty), cnst: !!globalScope.get(w.name).cnst })), locals, execLines, hasIsrH: !!isrH, hasIsrL: !!isrL };
 }
 
-function compile(src, sfr) {
+function compile(src, sfr, opt = {}) {
   const warnings = [];
   const warn = (msg, line) => warnings.push({ msg, line });
   const { toks, info } = preprocess(src, warn);
@@ -1052,12 +1077,12 @@ function compile(src, sfr) {
   const xm = info.macros.get('_XTAL_FREQ');
   if (xm && xm.body.length && xm.body[0].t === 'num') prog.xtal = xm.body[0].v;
   for (const pr of info.pragmas) { if (/\bWDT\s*=\s*ON\b/i.test(pr)) warn('#pragma config WDT = ON : le chien de garde n\'est pas simulé (mets WDT = OFF)', 0); }
-  const out = generate(prog, sfr, warn);
+  const out = generate(prog, sfr, warn, opt.debug);
   const seen = new Set();
   out.warnings = warnings.filter(w => { const k = w.msg + w.line; if (seen.has(k)) return false; seen.add(k); return true; });
   out.xtal = prog.xtal || null; out.pragmas = info.pragmas;
   return out;
 }
-return { compile, CErr, tname };
+return { compile, CErr, tname, sizeOf };
 })();
 export default CC;

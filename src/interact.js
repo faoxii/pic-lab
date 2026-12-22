@@ -1,10 +1,10 @@
 // Logique de branchement (clics sur broches et connecteurs)
 import { useStore, engine, pinName } from './state.js';
-import { MODS, placements, toWorld, picPinLocal, picConnLocal, PIN_TOP, TOP, SIG_LABEL, portWidth } from './layout.js';
+import { MODS, FACE, LINK, facePin, placements, toWorld, picPinLocal, picConnLocal, PIN_TOP, TOP, SIG_LABEL, portWidth } from './layout.js';
 import PICM from './engine/machine.js';
 const { PORTS } = PICM;
 
-export function modPinWorld(m, s, active) { const sl = placements(active)[m]; const [x, z] = toWorld(sl, MODS[m].pins[s]); return [x, PIN_TOP, z]; }
+export function modPinWorld(m, s, active) { if (m === 'bnc' && LINK[+s[2] - 1] === 'bnc') { const [x, z] = toWorld(placements(active).bncm, MODS.bncm.pins[s]); return [x, PIN_TOP, z]; } if (FACE[m]) return facePin(placements(active)[m], m, s); const sl = placements(active)[m]; const [x, z] = toWorld(sl, MODS[m].pins[s]); return [x, PIN_TOP, z]; }
 export function picPinWorld(p) { const [x, z] = picPinLocal(p); return [x, PIN_TOP, z]; }
 export function modConnWorld(m, g, active) { const sl = placements(active)[m]; const r = MODS[m].ribbons[g]; const [x, z] = toWorld(sl, [r.x, r.z]); return [x, TOP + 0.55, z]; }
 export function picConnWorld(port) { const [x, z] = picConnLocal(port); return [x, TOP + 0.55, z]; }
@@ -69,6 +69,8 @@ export function pick(t) {
   }
   if (pair('mod', 'mod')) {
     const g = [pend, t].find(x => x.mod === 'gbf'), b = [pend, t].find(x => x.mod === 'bnc');
+    const o = [pend, t].find(x => x.mod !== 'bnc' && x.mod !== 'gbf'); // sonde posée sur une broche de module : même fil que la broche du PIC
+    if (b && o) { const p = W[o.mod][o.sig]; if (p === null) toast(`${o.label} n'est relié à rien : branche-le d'abord au PIC.`); else { st.connect('bnc', b.sig, p); toast(`${b.label} mesure ${o.label} (${pinName(p)}).`); } useStore.setState({ pending: null }); return; }
     if (g && b) { st.connectDirect(b.sig); useStore.setState({ pending: null }); toast(`GBF relié directement à ${b.sig.toUpperCase()} de l'oscilloscope.`); return; }
   }
   if (pend.type === t.type) return start(t);
